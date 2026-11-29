@@ -1,6 +1,6 @@
 import { validateTerms, type ArtistTerms } from "./terms";
 import { MAX_DONATION_USDC, MAX_PRICE_USDC } from "./config";
-// Artist profiles. The featured demo profile lives here; every profile (that one included, once edited) is stored in KV.
+// Artist profiles. The featured artist lives here; every profile (that one included, once edited) is stored in KV.
 export type CommissionType = {
   id: string; name: string; medium: string; blurb: string;
   priceUsdc: number; /** v1 only; v2 pays in 4 x 25% */ advancePct?: number; deliveryDays: number; royaltyPct: number; color: "sol" | "rosa" | "cielo";
@@ -34,10 +34,193 @@ export type Artist = {
   terms?: ArtistTerms;
 };
 
-// Featured demo artist (fictional), shown on the landing and as the default profile.
-export const KATHO_SLUG = "malen";
+// Featured artist: public profile of Kathonejo, same handle as on her live page.
+export const KATHO_SLUG = "kathonejo";
+export const MALEN_SLUG = "malen";
 export const KATHO: Artist = {
-  slug: KATHO_SLUG,
+  "slug": "kathonejo",
+  "name": "Kathonejo",
+  "tagline": "Artista mágica · pintora y diseñadora",
+  "place": "La Boca, Buenos Aires",
+  "bio": "Pinto seres hechos de energías y elementos: están vivos y parecen conejos. Se nutren de la materialidad, el sol y la luna, las nubes y los símbolos que dan forma a pequeños universos. Trabajo con acrílico, acuarela, tinta y medios mixtos, y también en digital. Creer, crear, conectar.",
+  "address": "0x691a28b8e5b3835305173ec5c4678fa2ca019745",
+  "avatar": "/katho/katho.webp",
+  "portfolio": {
+    "label": "Portfolio",
+    "url": "https://kathonejo.com",
+    "note": "obras, muestras y novedades"
+  },
+  "links": [
+    {
+      "label": "Instagram",
+      "url": "https://www.instagram.com/kathonejo",
+      "handle": "@kathonejo"
+    },
+    {
+      "label": "X",
+      "url": "https://x.com/kathonejo",
+      "handle": "@kathonejo"
+    },
+    {
+      "label": "Farcaster",
+      "url": "https://farcaster.xyz/kathonejo",
+      "handle": "kathonejo"
+    },
+    {
+      "label": "objkt",
+      "url": "https://objkt.com/users/tz1RJrNjLgJfuJvWEvBgzBXdbeCnL5SKxMyj",
+      "handle": "obras digitales"
+    },
+    {
+      "label": "Blog mágico",
+      "url": "https://portrait.so/kathonejo",
+      "handle": "portrait.so"
+    }
+  ],
+  "donation": {
+    "enabled": true,
+    "suggestedUsdc": 3
+  },
+  "copy": {
+    "commissionTitle": "Comisiona a Kathonejo c:",
+    "aboutTitle": "Sobre mí",
+    "featuredTitle": "Mis obras",
+    "donateTitle": "Invitame un café",
+    "donateText": "Si te gusta lo que hago, podés mandarme una donación y apoyarme a esparcir magia, poder y conejitos por el mundo. ",
+    "commissionSub": "lleva un poco de magia!",
+    "commissionLede": "Dime  que estás imaginando y responderé a tu corazon, mira mis retratos personalizados y anímate a uno o da rienda suelta a mi imaginación y encarga una obra libre y solo para ti!"
+  },
+  "awards": [
+    "1er lugar arte tradicional · B-Arte, LaBitconf 2025",
+    "1er lugar · 155° aniversario de La Boca, 2025",
+    "1er lugar NFT · LEO Art, Gamma.Stacks 2026"
+  ],
+  "works": [
+    {
+      "src": "/katho/proof-of-work.webp",
+      "title": "Proof of Work and Genesis",
+      "detail": "2025 · acrílico y medios mixtos · 50 × 40 cm",
+      "certified": true
+    },
+    {
+      "src": "/katho/dos-monedas.webp",
+      "title": "Dos monedas y conejos de agua infinitos",
+      "detail": "2026 · acrílico y medios mixtos · 55 × 37 cm",
+      "certified": true
+    },
+    {
+      "src": "/katho/la-boca-de-noche.webp",
+      "title": "La Boca de Noche",
+      "detail": "2025 · acrílico y medios mixtos · 50 × 40 cm",
+      "certified": true
+    },
+    {
+      "src": "/katho/conejitos-piedra-espada.webp",
+      "title": "Conejitos de piedra y espada",
+      "detail": "2026 · pintura fluorescente sobre lienzo · 60 × 50 cm",
+      "certified": true
+    },
+    {
+      "src": "/katho/conejos-dorados.webp",
+      "title": "Conejos dorados bajo la luna",
+      "detail": "2024 · medios mixtos con tinta dorada · 50 × 40 cm",
+      "certified": true
+    },
+    {
+      "src": "/katho/trebol-conejos.webp",
+      "title": "Trébol × conejos"
+    },
+    {
+      "src": "/katho/conejo-mago.webp",
+      "title": "Conejo mago"
+    },
+    {
+      "src": "/katho/conejos-rojos.webp",
+      "title": "Conejos de fuego"
+    },
+    {
+      "src": "/katho/manos-sol.webp",
+      "title": "Manos y sol"
+    },
+    {
+      "src": "/katho/conejos-amarillos.webp",
+      "title": "Conejos amarillos"
+    },
+    {
+      "src": "/katho/rosa.webp",
+      "title": "Rosa"
+    },
+    {
+      "src": "/katho/manos-conejo.webp",
+      "title": "Manos y conejo"
+    }
+  ],
+  "types": [
+    {
+      "id": "boceto",
+      "name": "Obra pequeño formato 10x15 cms",
+      "medium": "Pintura acrílica hecha a mano en papel de algodón encarcado",
+      "blurb": "Dime la temática, qué imaginas y yo te ayudo! ",
+      "priceUsdc": 44,
+      "deliveryDays": 10,
+      "royaltyPct": 3,
+      "color": "cielo",
+      "physical": true,
+      "img": "/media/u/gbfptfvyhagu/c1810667a028c688.webp"
+    },
+    {
+      "id": "digital",
+      "name": "Retrato de tu mascota! 13x18 cms",
+      "medium": "Comisiona a tu amigo en acrílico",
+      "blurb": " Fondo negro y papel de acuarela 300grs",
+      "priceUsdc": 25,
+      "deliveryDays": 10,
+      "royaltyPct": 0,
+      "color": "rosa",
+      "physical": false,
+      "img": "/media/u/gbfptfvyhagu/8a456a6a7a1c29a2.webp"
+    },
+    {
+      "id": "retrato",
+      "name": "Michi retratos digitales! n x n ! ",
+      "medium": "Arte digital, varios archivos",
+      "blurb": "Comisiona a tu michi en una adorable imagen digital e imprela en varios formatos",
+      "priceUsdc": 22,
+      "deliveryDays": 7,
+      "royaltyPct": 0,
+      "color": "sol",
+      "physical": true,
+      "img": "/media/u/gbfptfvyhagu/207fb6ad17cbfbe8.webp"
+    },
+    {
+      "id": "t87204",
+      "name": "Arte editorial ",
+      "medium": "Ilustracion digital + tipográfico",
+      "blurb": "Ideal para editorial",
+      "priceUsdc": 35,
+      "deliveryDays": 7,
+      "royaltyPct": 5,
+      "color": "cielo",
+      "physical": true,
+      "img": "/media/u/gbfptfvyhagu/d91fe7c5508a46ca.webp"
+    }
+  ],
+  "terms": {
+    "mode": "builder",
+    "builder": {
+      "revisions": 2,
+      "commercial": false,
+      "credit": true,
+      "reproduction": "personal",
+      "shipping": "collector",
+      "royalty": true
+    }
+  }
+};
+
+// Previous featured demo profile. Kept so /@malen and its certificates stay reachable; not listed on the landing.
+export const MALEN: Artist = {
+  slug: MALEN_SLUG,
   name: "Malen Rivas",
   tagline: "Ilustradora y muralista · retratos y paisajes del sur",
   place: "San Carlos de Bariloche",
@@ -78,10 +261,11 @@ export const KATHO: Artist = {
   ],
 };
 
+
 export const RESERVED = new Set(["crear", "create", "api", "media", "demo", "admin", "adentu", "login", "editar", "new"]);
 export const SLUG_RE = /^[a-z0-9_]{3,24}$/;
 
-const isUrl = (u: unknown) => typeof u === "string" && u.length <= 500 && /^(https:\/\/|http:\/\/|\/media\/|\/demo\/)/.test(u);
+const isUrl = (u: unknown) => typeof u === "string" && u.length <= 500 && /^(https:\/\/|http:\/\/|\/media\/|\/demo\/|\/katho\/)/.test(u);
 const str = (v: unknown, max: number) => typeof v === "string" && v.length <= max;
 
 /** Limits shared by the editor (maxLength, hints, client check) and the Worker. One source of truth. */

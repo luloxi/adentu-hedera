@@ -5,7 +5,7 @@
 // - Image uploads to R2, served from /media/*
 import { Buffer } from "node:buffer";
 import { CONTRACT_ID, FAUCET_LOAD_USDC, FAUCET_MAX_BALANCE_USDC } from "../src/config";
-import { IMAGE_TYPES, KATHO, KATHO_SLUG, LIMITS, RESERVED, SLUG_RE, checkProfile, validateProfile, type Artist } from "../src/artist";
+import { IMAGE_TYPES, KATHO, KATHO_SLUG, MALEN, MALEN_SLUG, LIMITS, RESERVED, SLUG_RE, checkProfile, validateProfile, type Artist } from "../src/artist";
 import { KATHO_EXAMPLES, type StoredReview } from "../src/reviews";
 import { ADDR_RE, addressOf, balanceOf, certificateJson, donate, faucet as escrowFaucet, guestOk, handleEscrow, parties as escrowParties, type DonateRec, type EscrowEnv } from "./escrow";
 import { legacy } from "./legacy";
@@ -36,7 +36,7 @@ async function newSession(env: Env, s: Session) {
 
 async function getProfile(env: Env, slug: string): Promise<Artist | null> {
   const v = (await env.KV.get(`profile:${slug}`, "json")) as Artist | null;
-  const base = v || (slug === KATHO_SLUG ? { ...KATHO } : null);
+  const base = v || (slug === KATHO_SLUG ? { ...KATHO } : slug === MALEN_SLUG ? { ...MALEN } : null);
   if (!base) return null;
   const terms = (await env.KV.get(`terms:${slug}`, "json")) as Artist["terms"] | null;
   if (terms) base.terms = terms;
@@ -48,6 +48,7 @@ async function saveTerms(env: Env, slug: string, terms: Artist["terms"] | undefi
 }
 async function slugByAddress(env: Env, address: string) {
   if (address === KATHO.address && !(await env.KV.get(`profile:${KATHO_SLUG}`))) return KATHO_SLUG;
+  if (address === MALEN.address && !(await env.KV.get(`profile:${MALEN_SLUG}`))) return MALEN_SLUG;
   return env.KV.get(`addr:${address}`);
 }
 const canEdit = (s: Session | null, p: Artist) => !!s && ((!!s.address && s.address === p.address) || (!!s.email && !!p.googleEmail && s.email.toLowerCase() === p.googleEmail.toLowerCase()));
@@ -396,7 +397,7 @@ async function directory(env: Env): Promise<Response> {
   const ps = (await Promise.all(l.keys.map((k) => env.KV.get(k.name, "json")))).filter(Boolean) as Artist[];
   if (!ps.some((p) => p.slug === KATHO_SLUG)) ps.unshift(KATHO);
   // automated test artists (e2e "prueba…") stay reachable by URL but out of the directory
-  return json({ profiles: ps.filter((p) => !/^prueba/.test(p.slug) && p.kind !== "collector").map(card) });
+  return json({ profiles: ps.filter((p) => p.slug !== MALEN_SLUG && !/^prueba/.test(p.slug) && p.kind !== "collector").map(card) });
 }
 
 
