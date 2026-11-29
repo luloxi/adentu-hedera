@@ -843,7 +843,7 @@ function Letter({ typeId, t, P, signer, demo, run, setToast, busy, setupDemo, co
 function useNow() { const [n, setN] = useState(Date.now()); useEffect(() => { const x = setInterval(() => setN(Date.now()), 1000); return () => clearInterval(x); }, []); return n; }
 function fmtLeft(t: T, ms: number) { const s = Math.max(0, Math.floor(ms / 1000)); const m = Math.floor(s / 60); if (s >= 86400) { const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600); return `${t.days(d)}${h ? ` ${t === DICTS.en ? "and" : "y"} ${h} h` : ""}`; } return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m}:${String(s % 60).padStart(2, "0")}`; }
 
-const isImg = (u: string) => /^(https?:\/\/.+|\/media\/.+|\/demo\/.+)\.(webp|png|jpe?g|gif|avif)(\?.*)?$/i.test(u);
+const isImg = (u: string) => /^(https?:\/\/.+|\/media\/.+|\/demo\/.+|\/katho\/.+)\.(webp|png|jpe?g|gif|avif)(\?.*)?$/i.test(u);
 function WorkPreview({ url, alt, label }: { url: string; alt: string; label?: string }) {
   if (!url) return null;
   return (
