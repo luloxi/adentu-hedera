@@ -41,7 +41,7 @@ export const hederaProvider: EscrowProvider = {
     return { ...c, amount: BigInt(c.amount), issued_at: BigInt(c.issued_at) } as Certificate;
   },
   create: async (s, p) => {
-    const r = await call<{ id: number; hash: string }>("/create", { ...(await who(s)), ...p, total: p.total.toString() });
+    const r = await call<{ id: number; hash: string }>("/create", { ...(await who(s)), ...p, total: p.total.toString(), deadlineSecs: Math.floor(Date.now() / 1000) + p.deadlineSecs });
     return { hash: r.hash, value: r.id };
   },
   accept: (s, id) => op(s, id, "accept"),
