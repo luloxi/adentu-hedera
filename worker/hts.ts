@@ -80,5 +80,5 @@ export async function setPaused(env: HEnv, tokenId: string, paused: boolean) {
 
 export async function updateNftMetadata(env: HEnv, tokenId: string, serial: number, metadataUri: string) {
   const { c } = client(env);
-  return (await run(new TokenUpdateNftsTransaction().setTokenId(tokenId).setSerialNumbers([serial]).setMetadata(new TextEncoder().encode(metadataUri)), c)).txId;
+  return (await run(new TokenUpdateNftsTransaction().setTokenId(tokenId).setSerialNumbers([serial as any]).setMetadata(new TextEncoder().encode(metadataUri)), c)).txId;
 }

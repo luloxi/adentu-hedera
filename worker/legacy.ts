@@ -1,6 +1,9 @@
-import { COLLECTION_ROYALTY_PCT, configured, createCollection, createTopic, mintCertificate, setPaused, submitMessage, HEnv } from "./hedera";
-import { PAGE } from "./page";
+// @ts-nocheck -- first version, kept as is for its live URLs
+import { COLLECTION_ROYALTY_PCT, configured, createCollection, createTopic, mintCertificate, setPaused, submitMessage, HEnv } from "./hts";
+import { PAGE } from "./legacyPage";
 
+// First version of the app (single-page commissions with milestones). Kept so the certificates minted then
+// (NFT metadata at /api/cert/<id>.json) and their pages (/c/<id>) keep resolving.
 interface Env extends HEnv { KV: KVNamespace; PUBLIC_URL: string; ADMIN_TOKEN?: string }
 
 interface Milestone { title: string; done: boolean; doneAt?: string; hcs?: { seq: number; txId: string }; hcsError?: string }
@@ -52,13 +55,18 @@ async function mint(env: Env, c: Commission) {
   return c;
 }
 
-export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
-    const url = new URL(req.url); const p = url.pathname; const M = req.method;
-    if (url.hostname === "origen.lulox.com.ar") {
-      return Response.redirect("https://adentu.lulox.com.ar" + url.pathname + url.search, 301);
-    }
-    if (p === "/" || p.startsWith("/c/")) return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8" } });
+const LEGACY_ID = "[0-9a-f]{8}";
+export async function legacy(req: Request, env: Env, url: URL): Promise<Response | null> {
+  const p = url.pathname;
+  const mine = p.startsWith("/c/") || p.startsWith("/api/cert/") || p === "/api/legacy/config" || p === "/api/legacy/commissions"
+    || new RegExp(`^/api/commissions/${LEGACY_ID}(/|$)`).test(p);
+  if (!mine) return null;
+  return handle(req, env, url);
+}
+
+async function handle(req: Request, env: Env, url: URL): Promise<Response> {
+    const p = url.pathname.replace(/^\/api\/legacy\//, "/api/"); const M = req.method;
+    if (p.startsWith("/c/")) return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8" } });
     if (p === "/favicon.svg") return new Response(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#111"/><circle cx="32" cy="32" r="16" fill="none" stroke="#F5F5F3" stroke-width="6"/></svg>`, { headers: { "content-type": "image/svg+xml" } });
 
     if (p === "/api/config") return json({ network: "testnet", operator: env.HEDERA_ACCOUNT_ID || null, configured: configured(env), topicId: await env.KV.get("topic"), topicTx: await env.KV.get("topicTx"), tokenId: await env.KV.get("token"), tokenTx: await env.KV.get("tokenTx"), collectionRoyaltyPct: COLLECTION_ROYALTY_PCT });
@@ -130,8 +138,7 @@ export default {
       });
     }
     return bad("No encontrado", 404);
-  },
-};
+}
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" } as any)[ch]);
 function certSvg(c: Commission) {

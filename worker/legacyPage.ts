@@ -1,5 +1,5 @@
 export const PAGE = /* html */ `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Adentu · certificados de obra en Hedera</title><link rel="icon" href="/favicon.svg"><meta name="theme-color" content="#F5F5F3">
+<title>Adentu · certificados de obra en Hedera</title><link rel="icon" href="/icons/favicon.svg"><meta name="theme-color" content="#F5F5F3">
 <style>
 :root{--bg:#F5F5F3;--fg:#111;--mu:#6b6b6b;--ln:#ddd}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
@@ -23,10 +23,10 @@ let cfg={};
 async function api(p,o){const r=await fetch(p,o&&{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(o)});const d=await r.json();if(!r.ok)throw new Error(d.error||'Error');return d}
 function go(p){history.pushState(0,'',p);route()}
 addEventListener('popstate',route);document.addEventListener('click',e=>{const a=e.target.closest('a[data-l]');if(a){e.preventDefault();go(a.getAttribute('href'))}});
-async function route(){cfg=await fetch('/api/config').then(r=>r.json());const m=location.pathname.match(/^\\/c\\/([\\w-]+)/);m?detail(m[1]):home()}
+async function route(){cfg=await fetch('/api/legacy/config').then(r=>r.json());const m=location.pathname.match(/^\\/c\\/([\\w-]+)/);m?detail(m[1]):home()}
 function head(){return '<div class="top"><div><h1><a href="/" data-l style="text-decoration:none">Adentu</a></h1><div class="mu">Imagen, retrato, molde · encargos de obra con hitos y certificado de origen NFT en Hedera</div></div><div class="mu" style="font-size:13px">Hedera testnet'+(cfg.tokenId?' · <a target="_blank" href="https://hashscan.io/testnet/token/'+cfg.tokenId+'">colección HTS</a>':'')+(cfg.topicId?' · <a target="_blank" href="https://hashscan.io/testnet/topic/'+cfg.topicId+'">bitácora HCS</a>':'')+'</div></div>'}
 async function home(){
-  const list=await fetch('/api/commissions').then(r=>r.json());
+  const list=await fetch('/api/legacy/commissions').then(r=>r.json());
   app.innerHTML=head()+'<h2>Nuevo encargo</h2><form id="f"><label for="t">Obra</label><input id="t" required maxlength="120" placeholder="Mural «Río abajo»">'+
   '<label for="a">Artista</label><input id="a" required maxlength="80" placeholder="Nombre del artista">'+
   '<label for="d">Descripción</label><textarea id="d" maxlength="2000" placeholder="Técnica, medidas, condiciones"></textarea>'+
@@ -37,7 +37,7 @@ async function home(){
   '<h2>Encargos</h2>'+(list.length?list.map(c=>'<a class="card" data-l href="/c/'+c.id+'"><b>'+esc(c.title)+'</b> <span class="mu">· '+esc(c.artist)+'</span><span class="pill">'+esc(c.status)+'</span><div class="mu" style="font-size:13px">'+c.milestones.filter(x=>x.done).length+'/'+c.milestones.length+' hitos · '+c.amount+' '+esc(c.currency)+' · royalties '+c.royaltyPct+' %</div></a>').join(''):'<p class="mu">Todavía no hay encargos.</p>');
   $('#f').onsubmit=async e=>{e.preventDefault();const b=$('#b');b.disabled=true;$('#e').textContent='';
     try{let fileSha256;const f=$('#fi').files[0];if(f){const h=await crypto.subtle.digest('SHA-256',await f.arrayBuffer());fileSha256=[...new Uint8Array(h)].map(x=>x.toString(16).padStart(2,'0')).join('')}
-      const c=await api('/api/commissions',{title:$('#t').value,artist:$('#a').value,description:$('#d').value,amount:+$('#m').value,currency:$('#cu').value,royaltyPct:+$('#r').value,milestones:$('#h').value.split('\\n'),fileSha256});go('/c/'+c.id)}
+      const c=await api('/api/legacy/commissions',{title:$('#t').value,artist:$('#a').value,description:$('#d').value,amount:+$('#m').value,currency:$('#cu').value,royaltyPct:+$('#r').value,milestones:$('#h').value.split('\\n'),fileSha256});go('/c/'+c.id)}
     catch(x){$('#e').textContent=x.message;b.disabled=false}}
 }
 async function detail(id){
