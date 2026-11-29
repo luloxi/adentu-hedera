@@ -16,7 +16,11 @@ ok((await get(`/api/balance/${col.address}`)).balance > 0, "saldo de prueba carg
 const as = (g, extra = {}) => ({ signer: g.address, secret: g.secret, ...extra });
 const c = await post("/api/escrow/h/create", as(col, { artist: art.address, title: process.env.TITLE || "Obra de prueba e2e", brief: process.env.BRIEF || "Test automático", total: String(20n * 10_000_000n), deadlineSecs: Math.floor(Date.now() / 1000) + 86400 * 7, royaltyBps: 1000 }));
 ok(c.id > 0, `encargo #${c.id} creado (HCS ${c.hash})`);
-const id = c.id, h = "a".repeat(64);
+const fileHash = async (url) => {
+  const buf = await fetch(url.startsWith("http") ? url : BASE + url).then((r) => r.arrayBuffer());
+  return createHash("sha256").update(Buffer.from(buf)).digest("hex");
+};
+const id = c.id, h = await fileHash("/demo/molde-de-luna.svg");
 for (const [who, op, extra] of [[art, "accept"], [art, "sketches", { url: "/demo/molde-de-luna.svg", hash: h }], [col, "approveSketches"], [art, "jpg", { url: "/demo/molde-de-luna.svg", hash: h }], [art, "finals", { url: "/demo/molde-de-luna.svg", hash: h }], [col, "approve"]]) {
   const r = await post(`/api/escrow/h/${id}/${op}`, as(who, extra));
   ok(true, `${op} → ${r.hash}`);
@@ -29,5 +33,5 @@ await new Promise((r) => setTimeout(r, 6000));
 const nft = await fetch(`${MIRROR}/tokens/${cert.token_id}/nfts/${cert.serial}`).then((r) => r.json());
 ok(Buffer.from(nft.metadata, "base64").toString().endsWith(`/api/certificate/${id}.json`), "metadata del NFT apunta al JSON HIP-412");
 const meta = await get(`/api/certificate/${id}.json`);
-ok(meta.properties.sha256 === h && meta.properties.royalties_pct === 10, "metadata HIP-412 con hash y regalías");
+ok(meta.properties.sha256 === h && h !== "a".repeat(64) && meta.properties.royalties_pct === 10, "metadata HIP-412 con hash y regalías");
 console.log(`\nHashScan: https://hashscan.io/testnet/token/${cert.token_id}/${cert.serial}`);

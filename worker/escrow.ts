@@ -6,7 +6,11 @@ import { configured, mintCertificate, submitMessage, type HEnv } from "./hts";
 import { STATUS, allowedOp, ROLE_OF, splitQuarters, toView, type HRecord, type Op } from "../src/escrow/mapping";
 
 export interface EscrowEnv extends HEnv { KV: KVNamespace; PUBLIC_URL: string }
-type Ctx = { sessionAddress: (r: Request) => Promise<string | null>; priceOk: (artist: string, total: bigint, bps: number) => Promise<boolean> };
+type Ctx = {
+  sessionAddress: (r: Request) => Promise<string | null>;
+  priceOk: (artist: string, total: bigint, bps: number) => Promise<boolean>;
+  names?: (r: HRecord) => Promise<{ artist_name: string; collector_name: string; owner_name: string }>;
+};
 
 export const TOKEN_ID = "0.0.11655271";
 export const TOPIC_ID = "0.0.11655256";
@@ -15,6 +19,14 @@ const json = (d: unknown, status = 200) => new Response(JSON.stringify(d), { sta
 const fail = (error: string, status = 400, detail?: string) => json({ error, ...(detail ? { detail } : {}) }, status);
 
 const sha256hex = async (t: string) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t)))].map((x) => x.toString(16).padStart(2, "0")).join("");
+/** Trivial test fingerprints (e.g. 64 times "a") are not a real SHA-256. */
+export const isDummyHash = (h: string) => { const hex = String(h || "").toLowerCase().replace(/^sha256:/, "").replace(/[^0-9a-f]/g, ""); return hex.length === 64 && /^([0-9a-f])\1{63}$/.test(hex); };
+const HASH_RE = /^[0-9a-f]{64}$/;
+async function realHash(raw: string, url: string) {
+  const hex = String(raw || "").toLowerCase().replace(/^sha256:/, "").replace(/[^0-9a-f]/g, "").slice(0, 64);
+  if (HASH_RE.test(hex) && !isDummyHash(hex)) return hex;
+  return sha256hex(url || raw || "");
+}
 /** App address for a secret: 0x + 40 hex (same derivation as the browser). */
 export const addressOf = async (secret: string) => "0x" + (await sha256hex("adentu-account:" + secret)).slice(0, 40);
 export const ADDR_RE = /^0x[0-9a-f]{40}$/;
@@ -112,11 +124,12 @@ export async function handleEscrow(req: Request, env: EscrowEnv, p: string, ctx:
   const id = Number(m[1]), action = m[2];
   const r = await getRec(env, id);
   if (!r) return fail("not_found", 404);
-  if (!action && req.method === "GET") return json(toView(r, "USD"));
+  if (!action && req.method === "GET") return json({ ...toView(r, "USD"), ...(ctx.names ? await ctx.names(r) : {}) });
   if (action === "certificate" && req.method === "GET") {
     if (!r.cert) return fail("not_found", 404);
     return json({ id: r.id, commission_id: r.id, owner: r.collector, collector: r.collector, artist: r.artist, title: r.title, work_url: r.finals.url, work_hash: r.finals.hash,
-      amount: r.total, token: "USD", royalty_bps: r.royaltyBps, issued_at: r.cert.issuedAt, registry: r.cert.registry, token_id: r.cert.tokenId, serial: r.cert.serial, mint_tx: r.cert.mintTx });
+      amount: r.total, token: "USD", royalty_bps: r.royaltyBps, issued_at: r.cert.issuedAt, registry: r.cert.registry, token_id: r.cert.tokenId, serial: r.cert.serial, mint_tx: r.cert.mintTx,
+      txs: r.txs, ...(ctx.names ? await ctx.names(r) : {}) });
   }
   if (req.method !== "POST" || !action || !(action in ROLE_OF)) return fail("not_found", 404);
   const op = action as Op;
@@ -128,13 +141,16 @@ export async function handleEscrow(req: Request, env: EscrowEnv, p: string, ctx:
   if (!allowedOp(op, r, now)) return fail(op === "refund" && r.status <= STATUS.jpg ? "deadline_not_reached" : "bad_state", 409);
   const q = splitQuarters(BigInt(r.total));
   const release = async (i: number) => { await move(env, null, r.artist, q[i]); r.released = (BigInt(r.released) + q[i]).toString(); };
-  const evidence = () => ({ url: String(b?.url || "").slice(0, 500), hash: String(b?.hash || "").slice(0, 80) });
+  const evidence = async () => {
+    const url = String(b?.url || "").slice(0, 500);
+    return { url, hash: await realHash(String(b?.hash || ""), url) };
+  };
   switch (op) {
     case "accept": r.status = STATUS.budget; await release(0); break;
-    case "sketches": r.sketch = evidence(); r.status = STATUS.sketches; break;
+    case "sketches": r.sketch = await evidence(); r.status = STATUS.sketches; break;
     case "approveSketches": r.status = STATUS.sketchesOk; await release(1); break;
-    case "jpg": r.jpg = evidence(); r.status = STATUS.jpg; await release(2); break;
-    case "finals": r.finals = evidence(); r.status = STATUS.finals; break;
+    case "jpg": r.jpg = await evidence(); r.status = STATUS.jpg; await release(2); break;
+    case "finals": r.finals = await evidence(); r.status = STATUS.finals; break;
     case "approve": r.status = STATUS.completed; await release(3); break;
     case "refund": {
       const back = BigInt(r.total) - BigInt(r.released);
@@ -150,7 +166,8 @@ export async function handleEscrow(req: Request, env: EscrowEnv, p: string, ctx:
     case "registry": r.cert!.registry = String(b?.registry || "").slice(0, 200); break;
   }
   let hash = "";
-  try { hash = await log(env, { event: op, commission: id, by: who, status: r.status, ...(op === "sketches" || op === "jpg" || op === "finals" ? { sha256: evidence().hash } : {}) }); } catch {}
+  const evHash = op === "sketches" ? r.sketch.hash : op === "jpg" ? r.jpg.hash : op === "finals" ? r.finals.hash : "";
+  try { hash = await log(env, { event: op, commission: id, by: who, status: r.status, ...(evHash && !isDummyHash(evHash) ? { sha256: evHash } : {}) }); } catch {}
   r.txs[op] = hash;
   if (op === "approve") {
     try { await mint(env, r); hash = r.txs.mint || hash; } catch (e: any) { await putRec(env, r); return fail("provider_unavailable", 503, String(e?.message || e).slice(0, 200)); }

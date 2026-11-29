@@ -124,6 +124,11 @@ type Log = { step: string; hash: string; at: number };
 const logsKey = (id: number) => `adentu.log.${id}`;
 const getLogs = (id: number): Log[] => JSON.parse(localStorage.getItem(logsKey(id)) || "[]");
 const addLog = (id: number, step: string, hash: string) => localStorage.setItem(logsKey(id), JSON.stringify([...getLogs(id), { step, hash, at: Date.now() }]));
+/** Placeholder fingerprints from early tests (e.g. 64 times "a") — hide them; on-chain messages stay as they are. */
+const isDummyHash = (h: string) => { const hex = String(h || "").toLowerCase().replace(/^sha256:/, "").replace(/[^0-9a-f]/g, ""); return hex.length === 64 && /^([0-9a-f])\1{63}$/.test(hex); };
+const txAt = (tx: string) => { const m = /@(\d+)/.exec(tx); return m ? Number(m[1]) * 1000 : 0; };
+const chainLogs = (txs?: Partial<Record<string, string>>): Log[] =>
+  Object.entries(txs || {}).filter(([, h]) => !!h && !isDummyHash(h!)).map(([step, hash]) => ({ step, hash: hash!, at: txAt(hash!) }));
 const LOCAL_ARTIST = "adentu.artist.local.v3";
 
 // ---------- prefs (theme + language), same pattern as lulox.com.ar ----------
@@ -228,7 +233,7 @@ export default function App() {
   const artistAddrs = useMemo(() => [P.artist?.address, ...(P.isKatho ? [KATHO.address, demoAddrs?.artist] : [])].filter(Boolean) as string[], [P.artist?.address, P.isKatho, demoAddrs]);
   const [names, setNames] = useState<Record<string, string>>({});
   const resolve = (a: string) => { if (names[a] !== undefined) return; setNames((n) => ({ ...n, [a]: "" })); API.byAddress(a).then((r) => r && setNames((n) => ({ ...n, [a]: r.name }))); };
-  const nameOf = (a: string) => (artistAddrs.includes(a) ? artistName : mine.includes(a) ? (t === DICTS.en ? "you" : "vos") : names[a] || t.aCollector);
+  const nameOf = (a: string) => (artistAddrs.includes(a) ? artistName : mine.includes(a) ? (t === DICTS.en ? "you" : "vos") : names[a] || t.guestCollector);
 
   const run = useCallback(async (label: string, fn: () => Promise<any>) => {
     setBusy(label); setToast(null);
@@ -860,12 +865,12 @@ function DeliverForm({ t, busy, label, intro, onSend, run, dnda }: any) {
   // the file's fingerprint goes on-chain; images are also stored in R2 so the collector can see them
   const onFile = async (e: any) => {
     const f: File | undefined = e.target.files?.[0]; if (!f) return;
-    setHash("sha256:" + (await S.sha256(await f.arrayBuffer())));
+    setHash(await S.sha256(await f.arrayBuffer()));
     if (f.type.startsWith("image/")) await run(t.uploading, async () => setUrl(location.origin + (await API.upload(f))));
     else if (!url) setUrl(f.name);
   };
   return (
-    <form className="form" onSubmit={(e) => { e.preventDefault(); onSend(url.trim(), hash || "url:" + url.trim(), reg.trim()); }}>
+    <form className="form" onSubmit={(e) => { e.preventDefault(); const u = url.trim(); (async () => onSend(u, hash || (u ? await S.sha256(u) : ""), reg.trim()))(); }}>
       <p>{intro}</p>
       <label>{t.workLink}<input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://…" required /></label>
       <label className="file">{t.fileOpt}<input type="file" accept="image/*,application/pdf,application/zip" onChange={onFile} /></label>
@@ -884,7 +889,7 @@ function Ticket({ id, t, signer, run, setToast, tick, busy, demo, nameOf, resolv
   const [c, setC] = useState<S.Commission | null | undefined>(undefined);
   const [snap, setSnap] = useState<API.TermsSnap | null>(null);
   const now = useNow();
-  useEffect(() => { escrow.get(id).then((x) => { setC(x); resolve(x.artist); }).catch(() => setC(null)); }, [id, tick]);
+  useEffect(() => { escrow.get(id).then((x) => { setC(x); resolve(x.artist); resolve(x.collector); }).catch(() => setC(null)); }, [id, tick]);
   useEffect(() => { API.getCommissionTerms(id).then((v) => setSnap(v)).catch(() => setSnap(null)); }, [id, tick]);
   if (c === undefined) return <section className="sheet"><p className="mono">{t.loading}</p></section>;
   if (c === null) return <section className="sheet"><p>{t.notFoundCommission(pad(id))}</p><a href="#/">{t.back}</a></section>;
@@ -894,8 +899,11 @@ function Ticket({ id, t, signer, run, setToast, tick, busy, demo, nameOf, resolv
   const expired = left <= 0;
   const inEscrow = c.total - c.released - c.refunded;
   const quarter = c.total / 4n;
-  const logs = getLogs(id);
-  const aName = nameOf(c.artist);
+  const local = getLogs(id);
+  const seen = new Set(local.map((l) => l.hash));
+  const logs = [...chainLogs(c.txs).filter((l) => !seen.has(l.hash)), ...local.filter((l) => l.hash && !isDummyHash(l.hash))].sort((a, b) => a.at - b.at);
+  const aName = c.artist_name || nameOf(c.artist);
+  const cName = c.collector_name || nameOf(c.collector);
   const st = c.status;
   const open = st <= 4; // refundable after the deadline
   const step = (label: string, fn: () => Promise<{ hash: string }>, ok: string, ev?: API.InboxKind) => run(label, async () => {
@@ -935,7 +943,7 @@ function Ticket({ id, t, signer, run, setToast, tick, busy, demo, nameOf, resolv
           })}
         </ol>
         <dl className="typed-list">
-          <div><dt>{t.from}</dt><dd>{nameOf(c.collector)}</dd></div>
+          <div><dt>{t.from}</dt><dd>{cName}</dd></div>
           <div><dt>{t.to}</dt><dd>{aName}</dd></div>
           <div><dt>{t.value}</dt><dd>{usd(c.total)}</dd></div>
           <div><dt>{t.inEscrow}</dt><dd><b>{usd(inEscrow)}</b></dd></div>
@@ -998,7 +1006,7 @@ function Ticket({ id, t, signer, run, setToast, tick, busy, demo, nameOf, resolv
         {logs.length > 0 && (
           <div className="diary">
             <p className="label">{t.diary}</p>
-            <ul>{logs.map((l) => <li key={l.hash}><span className="mono small">{l.at ? hora(new Date(l.at)) : ""}</span> {l.step}. <a href={txLink(l.hash)} target="_blank" rel="noreferrer">{t.seeLc}</a></li>)}</ul>
+            <ul>{logs.map((l) => <li key={l.hash}><span className="mono small">{l.at ? hora(new Date(l.at)) : ""}</span> {t.hcsOp[l.step] || l.step}. <a href={txLink(l.hash)} target="_blank" rel="noreferrer">{t.seeLc}</a></li>)}</ul>
           </div>
         )}
       </section>
@@ -1009,7 +1017,7 @@ function Ticket({ id, t, signer, run, setToast, tick, busy, demo, nameOf, resolv
 function Cert({ id, t, signer, run, setToast, tick, busy, nameOf, resolve, P }: any) {
   const [c, setC] = useState<S.Certificate | null | undefined>(undefined);
   const [reg, setReg] = useState("");
-  useEffect(() => { escrow.certificate(id).then((x) => { setC(x); resolve(x.artist); }).catch(() => setC(null)); }, [id, tick]);
+  useEffect(() => { escrow.certificate(id).then((x) => { setC(x); resolve(x.artist); resolve(x.collector); resolve(x.owner); }).catch(() => setC(null)); }, [id, tick]);
   const [verifyOn, setVerifyOn] = useState(CONTRACT_ID);
   useEffect(() => { escrow.certContract(id).then(setVerifyOn).catch(() => {}); }, [id]);
   // the DNDA number the artist left when delivering the finals (journal) pre-fills the on-chain link
@@ -1018,22 +1026,33 @@ function Cert({ id, t, signer, run, setToast, tick, busy, nameOf, resolve, P }: 
   if (c === null) return <section className="sheet"><p>{t.notFoundCert(pad(id))}</p><a href="#/">{t.back}</a></section>;
   const d = new Date(Number(c.issued_at) * 1000);
   const isArtist = signer?.address === c.artist;
+  const aName = c.artist_name || nameOf(c.artist);
+  const cName = c.collector_name || nameOf(c.collector);
+  const oName = c.owner_name || nameOf(c.owner);
+  const print = c.work_hash && !isDummyHash(c.work_hash) ? c.work_hash : "";
+  const logs = chainLogs(c.txs);
   return (
     <>
       <a className="back" href={`#/encargo/${c.commission_id}`}>{t.backCommission}</a>
       <section className="sheet cert">
         <p className="label"><AdentuMark className="seal-mark" />{t.certNo} {pad(c.id)}</p>
         <h2 className="title">{c.title}</h2>
-        <p className="cert-text">{t.certText(nameOf(c.artist), nameOf(c.collector), fecha(d), usd(c.amount), c.royalty_bps / 100)}</p>
+        <p className="cert-text">{t.certText(aName, cName, fecha(d), usd(c.amount), c.royalty_bps / 100)}</p>
         <WorkPreview url={c.work_url} alt={t.deliveredWork} />
         <dl className="typed-list">
-          <div><dt>{t.artistLc}</dt><dd>{nameOf(c.artist)}</dd></div>
-          <div><dt>{t.belongsTo}</dt><dd>{nameOf(c.owner)}</dd></div>
-          <div className="full"><dt>{t.fingerprint}</dt><dd className="mono small wrap">{c.work_hash}</dd></div>
+          <div><dt>{t.artistLc}</dt><dd>{aName}</dd></div>
+          <div><dt>{t.belongsTo}</dt><dd>{oName}</dd></div>
+          {print ? <div className="full"><dt>{t.fingerprint}</dt><dd className="mono small wrap">{print}</dd></div> : null}
           <div className="full"><dt>{t.registry}</dt><dd>{c.registry || t.noRegistry}</dd></div>
         </dl>
         <span className="seal seal-text" aria-hidden>ADENTU</span>
         <p className="small">{c.token_id && c.serial ? <><a href={`https://hashscan.io/testnet/token/${c.token_id}/${c.serial}`} target="_blank" rel="noreferrer">NFT {c.token_id} #{c.serial} ↗</a> · </> : null}{c.mint_tx ? <><a href={txLink(c.mint_tx)} target="_blank" rel="noreferrer">TokenMint ↗</a> · </> : null}<a href={accLink(verifyOn)} target="_blank" rel="noreferrer">{t.verify}</a> · <a href="/tokenizacion">{t.tokenLink}</a></p>
+        {logs.length > 0 && (
+          <div className="diary">
+            <p className="label">{t.diary}</p>
+            <ul>{logs.map((l) => <li key={l.hash}><span className="mono small">{l.at ? hora(new Date(l.at)) : ""}</span> {t.hcsOp[l.step] || l.step}. <a href={txLink(l.hash)} target="_blank" rel="noreferrer">{t.seeLc}</a></li>)}</ul>
+          </div>
+        )}
       </section>
       <section className="sheet">
         <details>

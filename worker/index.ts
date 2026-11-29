@@ -416,7 +416,7 @@ async function displayName(env: Env, address: string, sess: Session | null): Pro
   if (sess?.username?.trim()) return sess.username.trim();
   const local = (sess?.email || "").split("@")[0];
   if (local) return local;
-  return "Coleccionista";
+  return "Coleccionista invitado";
 }
 function mapExample(e: (typeof KATHO_EXAMPLES)[number]) {
   return { id: e.id, sample: true, name: e.name, type: e.type, typeEn: e.typeEn, img: e.img, date: e.date, stars: e.stars, text: e.text, textEn: e.textEn };
@@ -610,13 +610,30 @@ async function api(req: Request, env: Env, url: URL): Promise<Response> {
     google: env.GOOGLE_CLIENT_ID || null, embedded: true, email: !!(env.EMAIL && env.EMAIL_FROM), vapid: env.VAPID_PUBLIC || null,
     escrow: { provider: "hedera", token: CONTRACT_ID },
   });
-  const hctx = { sessionAddress: async (r: Request) => (await getSession(r, env))?.address ?? null, priceOk: (artist: string, total: bigint, bps: number) => priceMatches(env, artist, total, bps) };
+  const namesOf = async (r: { id: number; artist: string; collector: string }) => {
+    const meta = (await env.KV.get(`cmeta:${CONTRACT_ID}:${r.id}`, "json")) as { slug?: string } | null;
+    const slug = meta?.slug || (await slugByAddress(env, r.artist));
+    const prof = slug ? await getProfile(env, slug) : null;
+    const artist_name = (prof?.name || (await env.KV.get(`label:${r.artist}`)) || "").trim();
+    const collector_name = await displayName(env, r.collector, null);
+    return { artist_name, collector_name, owner_name: collector_name };
+  };
+  const hctx = { sessionAddress: async (r: Request) => (await getSession(r, env))?.address ?? null, priceOk: (artist: string, total: bigint, bps: number) => priceMatches(env, artist, total, bps), names: namesOf };
   if (p.startsWith("/api/escrow/h")) return handleEscrow(req, env, p, hctx);
   const bm = p.match(/^\/api\/balance\/(0x[0-9a-f]{40})$/);
   if (bm) { const b = await balanceOf(env, bm[1]); return json({ balance: b === null ? null : Number(b) / 1e7 }); }
   if (p === "/api/donate" && method === "POST") return donate(req, env, hctx);
   const cm = p.match(/^\/api\/certificate\/(\d+)\.json$/);
-  if (cm) return certificateJson(env, Number(cm[1]), async (a) => (await env.KV.get(`label:${a}`)) || "");
+  if (cm) {
+    const id = Number(cm[1]);
+    const parties = await escrowParties(env, id);
+    return certificateJson(env, id, async (a) => {
+      if (!parties) return (await env.KV.get(`label:${a}`)) || a;
+      const n = await namesOf({ id, artist: parties.artist, collector: parties.collector });
+      if (a === parties.artist) return n.artist_name || a;
+      return n.collector_name || a;
+    });
+  }
   if (p === "/api/notify/commission" && method === "POST") return notifyCommission(req, env);
   if (p === "/api/notify/event" && method === "POST") return notifyEvent(req, env);
   if (p === "/api/notify/settings") return notifySettings(req, env);
@@ -675,11 +692,12 @@ async function api(req: Request, env: Env, url: URL): Promise<Response> {
     const free = SLUG_RE.test(slug) && !RESERVED.has(slug) && !(await getProfile(env, slug));
     return json({ available: free });
   }
-  if ((m = p.match(/^\/api\/profiles\/by-address\/(G[A-Z2-7]{55})$/))) {
-    const slug = await slugByAddress(env, m[1]);
+  if ((m = p.match(/^\/api\/profiles\/by-address\/(0x[0-9a-fA-F]{40}|G[A-Z2-7]{55})$/))) {
+    const address = m[1].startsWith("0x") ? m[1].toLowerCase() : m[1];
+    const slug = await slugByAddress(env, address);
     const prof = slug ? await getProfile(env, slug) : null;
     if (prof) return json({ slug: prof.slug, name: prof.name });
-    const label = await env.KV.get(`label:${m[1]}`);
+    const label = await env.KV.get(`label:${address}`);
     return json(label ? { name: label } : null);
   }
   if ((m = p.match(/^\/api\/donations\/([a-z0-9_]{3,24})$/)) && method === "GET") return donationBoard(env, m[1]);

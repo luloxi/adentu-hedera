@@ -48,12 +48,16 @@ export type Commission = {
   ext_deadline: bigint; ext_reason: string; extensions: number;
   /** HTS token id of the certificate collection, once minted. */
   escrow?: string;
+  txs?: Partial<Record<string, string>>;
+  artist_name?: string; collector_name?: string; owner_name?: string;
 };
 export type Certificate = {
   id: number; commission_id: number; owner: string; collector: string; artist: string; title: string;
   work_url: string; work_hash: string; amount: bigint; token: string; royalty_bps: number; issued_at: bigint; registry: string;
   /** HTS NFT: token id, serial and the mint transaction. */
   token_id?: string; serial?: number; mint_tx?: string;
+  txs?: Partial<Record<string, string>>;
+  artist_name?: string; collector_name?: string; owner_name?: string;
 };
 
 async function call<T>(path: string, body?: unknown): Promise<T> {
