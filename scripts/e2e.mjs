@@ -14,7 +14,7 @@ const col = guest(), art = guest();
 const f = await post("/api/faucet", { address: col.address });
 ok((await get(`/api/balance/${col.address}`)).balance > 0, "saldo de prueba cargado" + (f.hash ? ` (HCS ${f.hash})` : ""));
 const as = (g, extra = {}) => ({ signer: g.address, secret: g.secret, ...extra });
-const c = await post("/api/escrow/h/create", as(col, { artist: art.address, title: "Obra de prueba e2e", brief: "Test automático", total: String(20n * 10_000_000n), deadlineSecs: Math.floor(Date.now() / 1000) + 86400 * 7, royaltyBps: 1000 }));
+const c = await post("/api/escrow/h/create", as(col, { artist: art.address, title: process.env.TITLE || "Obra de prueba e2e", brief: process.env.BRIEF || "Test automático", total: String(20n * 10_000_000n), deadlineSecs: Math.floor(Date.now() / 1000) + 86400 * 7, royaltyBps: 1000 }));
 ok(c.id > 0, `encargo #${c.id} creado (HCS ${c.hash})`);
 const id = c.id, h = "a".repeat(64);
 for (const [who, op, extra] of [[art, "accept"], [art, "sketches", { url: "/demo/molde-de-luna.svg", hash: h }], [col, "approveSketches"], [art, "jpg", { url: "/demo/molde-de-luna.svg", hash: h }], [art, "finals", { url: "/demo/molde-de-luna.svg", hash: h }], [col, "approve"]]) {

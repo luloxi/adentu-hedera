@@ -1,117 +1,96 @@
 # Adentu
 
-**Encargos de obra con hitos y certificado de origen NFT en Hedera.**
-*Adentu* es una palabra en mapudungun que significa imagen, retrato, molde.
-Track Hedera · Arte e industrias creativas · FLAT 2026 (Sin Coordenadas).
+**Adentu** (mapudungun: *imagen, retrato, molde*) es el link de los artistas visuales: un perfil público con obras, reseñas y donaciones, y **encargos de obra que se pagan por etapas** y terminan con un **certificado de origen NFT en Hedera**.
 
-App viva: **https://adentu.lulox.com.ar** (Hedera **testnet**)
+- App: https://adentu.lulox.com.ar
+- Perfil de ejemplo: https://adentu.lulox.com.ar/@malen
+- Track: FLAT 2026 · Hedera · Arte e industrias creativas
+- Red: **Hedera Testnet** únicamente. La plata es de prueba.
 
-El subdominio anterior, https://origen.lulox.com.ar, responde con un redirect 301 a la misma ruta en `adentu.lulox.com.ar`. Así siguen resolviendo las URLs de metadata de los NFT ya minteados (por ejemplo `/api/cert/be14ff83.json`).
+## Cómo funciona
 
-## El problema
+1. El coleccionista elige un artista y le encarga una obra (título, idea, valor, plazo, regalías).
+2. El valor queda guardado y se libera en **4 hitos de 25 %**: presupuesto aceptado, bocetos, JPG y finales.
+3. Lo que todavía no se liberó es reembolsable; el plazo se puede extender de común acuerdo.
+4. Cuando el coleccionista aprueba los finales, se **mintea el certificado de origen** como NFT (HTS) con metadata HIP-412, a nombre de la obra, el artista, el coleccionista, la huella SHA-256 del archivo final y las regalías.
+5. Cada paso queda registrado como mensaje en un **topic HCS**, con su link a HashScan.
 
-Cuando alguien encarga una obra (un mural, una ilustración, una escultura) el acuerdo vive en chats y transferencias sueltas. Al terminar, no queda una prueba verificable de **quién la hizo, qué se entregó, cuánto se pagó y qué royalties se pactaron**. Si la obra se revende, el artista no tiene cómo demostrar su autoría ni cobrar su parte.
+## Integración con Hedera
 
-## La solución
+Todo usa [`@hiero-ledger/sdk`](https://www.npmjs.com/package/@hiero-ledger/sdk) desde un Cloudflare Worker. Una cuenta operadora del servidor firma todo, así que no hay wallets de usuario ni contratos EVM.
 
-Adentu registra el encargo y cada hito en Hedera y, al completar el último hito, emite un **certificado de origen como NFT** en Hedera Token Service:
+| Recurso | ID | HashScan |
+|---|---|---|
+| Cuenta operadora | `0.0.11655224` | https://hashscan.io/testnet/account/0.0.11655224 |
+| Colección HTS (NON_FUNGIBLE_UNIQUE, regalía 10 %) | `0.0.11655271` | https://hashscan.io/testnet/token/0.0.11655271 |
+| Topic HCS (bitácora de hitos) | `0.0.11655256` | https://hashscan.io/testnet/topic/0.0.11655256 |
 
-1. **Encargo**: obra, artista, monto, moneda, royalties % e hitos. Se calcula el **SHA-256** del archivo de la obra (en el navegador, el archivo nunca se sube) o, si no hay archivo, de la descripción.
-2. **Hitos**: cada hito completado se publica como mensaje en un **topic de HCS** (bitácora pública e inmutable con timestamp de consenso).
-3. **Certificado**: al completar el último hito, el server mintea un NFT por **HTS** en la colección existente. La metadata del NFT apunta a un JSON **HIP-412** con obra, artista, monto, royalties, hash y la lista de hitos con su número de secuencia en HCS. La vista muestra los links a **HashScan**.
+- **HTS:** `TokenCreateTransaction` con `CustomRoyaltyFee` del 10 %; la cuenta operadora tiene las claves admin, supply, pause, metadata y fee schedule. `TokenMintTransaction` crea un NFT por cada obra aprobada; `TokenPause` y `TokenUpdateNfts` están disponibles para administrarla (`worker/hts.ts`).
+- **HCS:** `TopicMessageSubmitTransaction` por cada acción del encargo (create, accept, sketches, jpg, finals, approve, refund, extensión) y por cada donación (`worker/escrow.ts`).
+- **Metadata:** `https://adentu.lulox.com.ar/api/certificate/<id>.json` (HIP-412).
+- La colección se llama `ORIGEN` on-chain porque se creó con el primer nombre del proyecto. No se creó otra para ahorrar HBAR.
 
-La colección se creó con un **royalty fee schedule on-chain** (10 % al tesoro en cada reventa) y el server tiene las claves de administración: supply (mint), admin, pause, metadata y fee schedule. No hace falta wallet: la cuenta operadora la maneja el server.
+Para que el SDK funcione en Workers se usa su build web (gRPC-web sobre `fetch`) con `nodejs_compat`. Además se definen `globalThis.window.crypto`, los memos se mantienen cortos y cada transacción se fija a los nodos 0.0.3–0.0.5.
 
-La colección HTS en testnet sigue llamándose `ORIGEN` (token `0.0.11655271`). Renombrarla on-chain gasta HBAR y no cambia el id ni los NFT ya emitidos, así que se deja como está.
+### Modelo de cuentas
 
-**Modelo de negocio:** una comisión por certificado emitido a talleres, galerías y plataformas de encargos, más un plan para coleccionistas que verifican la procedencia antes de comprar. Los royalties on-chain hacen que el artista y la plataforma cobren en cada reventa.
-
-## Pruebas en testnet (HashScan)
-
-| Qué | Link |
-|---|---|
-| Colección NFT (TokenCreate, NON_FUNGIBLE_UNIQUE + royalty fee) `0.0.11655271` | https://hashscan.io/testnet/token/0.0.11655271 |
-| Tx TokenCreate | https://hashscan.io/testnet/transaction/1795911767.670525947 |
-| Certificado NFT #1 («Mural Río abajo») | https://hashscan.io/testnet/token/0.0.11655271/1 |
-| Tx TokenMint | https://hashscan.io/testnet/transaction/1795911793.891395895 |
-| Topic HCS (bitácora de hitos) `0.0.11655256` | https://hashscan.io/testnet/topic/0.0.11655256 |
-| Cuenta operadora `0.0.11655224` | https://hashscan.io/testnet/account/0.0.11655224 |
-| Encargo de demo en la app | https://adentu.lulox.com.ar/c/be14ff83 |
+- **Invitado:** el navegador genera un secreto local y su dirección de app (`0x` + 40 hex = `sha256("adentu-account:" + secreto)`). El Worker la verifica en cada acción.
+- **Cuenta con contraseña:** el servidor le asigna una dirección de app y la autentica con la cookie de sesión.
+- Los saldos son **USD de prueba** que guarda el Worker en KV; el botón de carga da US$ 200. El estado del encargo (estados 0–7) también va en KV, y la fuente auditable es el topic HCS.
 
 ## Stack
 
-- **Hedera SDK `@hiero-ledger/sdk`** (Hiero JS SDK), red **testnet**.
-- **HTS**: `TokenCreateTransaction` (NFT, `CustomRoyaltyFee`, claves admin/supply/pause/metadata/fee schedule), `TokenMintTransaction`; `TokenPause`/`TokenUnpause` y `TokenUpdateNfts` disponibles en el server para administración.
-- **HCS**: `TopicCreateTransaction` + `TopicMessageSubmitTransaction` por encargo, hito y certificado.
-- **Hedera Mirror Nodes** REST para los tests (verifica token, royalty y metadata del NFT).
-- **Cloudflare Workers** (TypeScript) + **Workers KV** para el estado. UI en HTML y JS sin framework, servida por el mismo Worker.
+- Frontend: Vite + React + TypeScript (`src/`), PWA, tema claro/oscuro, español e inglés.
+- Backend: Cloudflare Worker (`worker/index.ts`) con KV (estado) y R2 (imágenes); sirve `dist/` como SPA.
+- `worker/escrow.ts`: escrow por hitos, saldos, donaciones y metadata del certificado.
+- `worker/hts.ts`: cliente Hedera (HTS + HCS).
+- `worker/legacy.ts`: rutas de la primera versión (`/c/<id>`, `/api/cert/<id>.json`). Ahí está el NFT #1, cuya metadata on-chain apunta a esas URLs.
+- `origen.lulox.com.ar` redirige con 301 a la misma ruta en `adentu.lulox.com.ar`.
 
-### SDK en Cloudflare Workers
-
-Workers no tiene gRPC nativo. Con `nodejs_compat`, wrangler resuelve el build web del SDK, que habla **gRPC-web sobre `fetch()`** con los proxies de los nodos de testnet. Hubo que resolver dos detalles, documentados en `src/hedera.ts`:
-- El build web usa `window.crypto.subtle`; en workerd se define `window = { crypto }`.
-- protobufjs con el `Buffer` de `nodejs_compat` falla con strings de 40 caracteres o más, así que el nombre y el memo del token se mantienen cortos. Los datos largos van en la metadata HIP-412.
-
-Cada transacción se fija a pocos nodos (`0.0.3`–`0.0.5`) para firmar menos veces y bajar el CPU por request.
-
-## Instalación y desarrollo local
-
-Requisitos: Node 20 o superior y una cuenta de Cloudflare. Para la cuenta de testnet, usá el faucet de https://portal.hedera.com, que acepta una dirección EVM.
+## Instalar y correr
 
 ```bash
-git clone https://github.com/luloxi/adentu-hedera && cd adentu-hedera
 npm install
-cp .dev.vars.example .dev.vars   # completar con tu cuenta de testnet (gitignored)
-npm run dev                      # http://localhost:8787
+cp .dev.vars.example .dev.vars   # completar con una cuenta de testnet
+npm run build && npx wrangler dev # http://localhost:8787
+npm run typecheck
 ```
 
-### Variables de entorno
+Variables (`.dev.vars` en local, `wrangler secret put` en producción, **nunca en el repo**):
 
-| Variable | Tipo | Descripción |
-|---|---|---|
-| `HEDERA_ACCOUNT_ID` | secret | Cuenta operadora de testnet (`0.0.x`) |
-| `HEDERA_PRIVATE_KEY` | secret | Clave privada ECDSA (hex) de esa cuenta |
-| `ADMIN_TOKEN` | secret (opcional) | Habilita `POST /api/commissions/:id/pause` y `/unpause` |
-| `HEDERA_NETWORK` | var | `testnet` |
-| `PUBLIC_URL` | var | URL pública, se usa en la metadata de los NFT nuevos (`https://adentu.lulox.com.ar`) |
+| Variable | Qué es |
+|---|---|
+| `HEDERA_ACCOUNT_ID` | cuenta operadora de testnet (`0.0.x`) |
+| `HEDERA_PRIVATE_KEY` | su clave privada (ECDSA o ED25519) |
+| `ADMIN_TOKEN` | token para las rutas de administración |
 
-Las claves **nunca** van al repo: en local se cargan en `.dev.vars` (en `.gitignore`) y en producción, como secrets de wrangler.
+`HEDERA_NETWORK=testnet` y `PUBLIC_URL` van en `wrangler.jsonc`.
 
-## Despliegue (Cloudflare)
+## Deploy en Cloudflare
 
 ```bash
-npx wrangler kv namespace create adentu         # poner el id en wrangler.jsonc
+npx wrangler kv namespace create KV     # poner el id en wrangler.jsonc
+npx wrangler r2 bucket create adentu-media
 npx wrangler secret put HEDERA_ACCOUNT_ID
 npx wrangler secret put HEDERA_PRIVATE_KEY
-npx wrangler secret put ADMIN_TOKEN             # opcional
-npm run deploy                                  # custom domains en wrangler.jsonc (routes)
+npx wrangler secret put ADMIN_TOKEN
+npm run deploy                          # vite build && wrangler deploy
 ```
 
-Custom domains: `adentu.lulox.com.ar` (app) y `origen.lulox.com.ar` (redirect 301 a la misma ruta en Adentu). No hay que registrar un dominio nuevo: ambos son subdominios de la zona `lulox.com.ar`.
-
-La primera vez que hace falta, el server crea solo el topic HCS y la colección HTS y guarda sus ids en KV.
+Las rutas `adentu.lulox.com.ar` y `origen.lulox.com.ar` están declaradas como custom domains en `wrangler.jsonc`. Los IDs de la colección y del topic están en `worker/escrow.ts` y `src/config.ts`. Para usar otra cuenta, creá los tuyos con `createCollection` / `createTopic` (`worker/hts.ts`) y reemplazá esos IDs.
 
 ## Testing
 
-Test end-to-end contra un deploy (local o prod). Crea un encargo, completa los hitos, espera el mint y verifica en el **Mirror Node**: token NFT, royalty fee schedule, metadata del NFT apuntando al JSON HIP-412, y hash y royalties en la metadata.
-
 ```bash
-npm run dev & npm test           # contra localhost:8787
-npm run test:prod                # contra https://adentu.lulox.com.ar (gasta HBAR de testnet)
+BASE_URL=https://adentu.lulox.com.ar node scripts/e2e.mjs
 ```
 
-Chequeo de build sin desplegar: `npm run build`.
+La prueba crea dos invitados, carga saldo, encarga una obra y recorre los 6 pasos hasta la aprobación. Después verifica el certificado, el NFT en el Mirror Node y la metadata HIP-412. Gasta un poco de HBAR de testnet (~0.4 por mint).
 
-## API
+## Transacciones de ejemplo
 
-| Método | Ruta | Descripción |
-|---|---|---|
-| GET | `/api/config` | Red, cuenta operadora, ids de colección y topic |
-| GET/POST | `/api/commissions` | Lista y crea encargos |
-| GET | `/api/commissions/:id` | Detalle |
-| POST | `/api/commissions/:id/milestones/:i/complete` | Completa un hito (HCS) y, si es el último, mintea el certificado (HTS) |
-| POST | `/api/commissions/:id/mint` | Reintenta un mint fallido |
-| GET | `/api/cert/:id.json` · `.svg` | Metadata HIP-412 e imagen del certificado |
+- NFT #1 (primera versión): https://hashscan.io/testnet/token/0.0.11655271/1, certificado en https://adentu.lulox.com.ar/c/be14ff83
+- NFT #3 (encargo #1, flujo actual): https://hashscan.io/testnet/token/0.0.11655271/3, mint https://hashscan.io/testnet/transaction/0.0.11655224-1795914064-744082531
 
 ## Licencia
 
