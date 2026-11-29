@@ -1,21 +1,29 @@
 {
   "name": "adentu-hedera",
   "version": "1.0.0",
-  "description": "Adentu: encargos de obra con hitos y certificado de origen NFT en Hedera (HTS + HCS) \u2014 FLAT 2026",
+  "description": "Adentu: encargos de obra con hitos y certificado de origen NFT en Hedera (HTS + HCS) — FLAT 2026",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "build": "wrangler deploy --dry-run --outdir .wrangler/out",
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc",
+    "deploy": "vite build && wrangler deploy",
     "test": "node scripts/e2e.mjs",
     "test:prod": "BASE_URL=https://adentu.lulox.com.ar node scripts/e2e.mjs"
   },
   "license": "MIT",
   "type": "module",
   "dependencies": {
-    "@hiero-ledger/sdk": "^2.91.0"
+    "@hiero-ledger/sdk": "^2.91.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261127.1",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
     "typescript": "^7.0.2",
+    "vite": "^8.4.0",
     "wrangler": "^4.168.0"
   },
   "private": true
