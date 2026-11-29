@@ -44,6 +44,7 @@ export const KATHO: Artist = {
   "place": "La Boca, Buenos Aires",
   "bio": "Pinto seres hechos de energías y elementos: están vivos y parecen conejos. Se nutren de la materialidad, el sol y la luna, las nubes y los símbolos que dan forma a pequeños universos. Trabajo con acrílico, acuarela, tinta y medios mixtos, y también en digital. Creer, crear, conectar.",
   "address": "0x691a28b8e5b3835305173ec5c4678fa2ca019745",
+  "googleEmail": "kathonejo@gmail.com",
   "avatar": "/katho/katho.webp",
   "portfolio": {
     "label": "Portfolio",

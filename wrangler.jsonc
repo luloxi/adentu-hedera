@@ -13,6 +13,6 @@
   "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "adentu-media" }],
   // Public values only. Secrets (wrangler secret put): HEDERA_ACCOUNT_ID, HEDERA_PRIVATE_KEY, ADMIN_TOKEN (optional), VAPID_JWK (optional).
   // The Cloudflare Worker name stays origen-hedera to keep the existing custom domain attachment.
-  "vars": { "HEDERA_NETWORK": "testnet", "PUBLIC_URL": "https://adentu.lulox.com.ar" },
+  "vars": { "GOOGLE_CLIENT_ID": "106402432160-c8pq4t1bf98ivi3kdr6rsn7v71iib5pr.apps.googleusercontent.com", "HEDERA_NETWORK": "testnet", "PUBLIC_URL": "https://adentu.lulox.com.ar" },
   "observability": { "enabled": true }
 }
