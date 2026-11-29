@@ -1,0 +1,1980 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Keypair } from "./hedera";
+import * as S from "./hedera";
+import * as API from "./api";
+import { escrow, EscrowError } from "./escrow";
+import { CONTRACT_ID, DEMO_VIDEO_POSTER, DEMO_VIDEO_URL, DEMO_VIDEO_YOUTUBE, accLink, txLink } from "./config";
+import { COPY_KEYS, KATHO, KATHO_SLUG, LIMITS, SLUG_RE, checkProfile, isPhysical, type Artist, type CommissionType, type CopyKey, type LinkItem } from "./artist";
+import { DICTS, err, setLangGlobal, type Lang, type T } from "./i18n";
+import { DNDA, TOKEN, type Page } from "./content";
+import { ShareButton } from "./Share";
+import { PastCommissions } from "./PastCommissions";
+import { ArtistTermsBox, TermsFields } from "./TermsFields";
+import { AdentuMark } from "./AdentuMark";
+import { cleanTerms, hashTerms, renderTerms } from "./terms";
+import { describeProblem } from "./profileProblem";
+
+// ---------- routing ----------
+type Sub = { page: "perfil" } | { page: "encargar"; type: string } | { page: "encargo"; id: number } | { page: "cert"; id: number } | { page: "artista" };
+const parseSub = (): Sub => {
+  const h = location.hash; let m;
+  if ((m = h.match(/^#\/encargo\/(\d+)/))) return { page: "encargo", id: +m[1] };
+  if ((m = h.match(/^#\/certificado\/(\d+)/))) return { page: "cert", id: +m[1] };
+  if ((m = h.match(/^#\/encargar\/([\w-]+)/))) return { page: "encargar", type: m[1] };
+  if (h.startsWith("#/artista")) return { page: "artista" };
+  return { page: "perfil" };
+};
+const pathSlug = () => { const m = decodeURIComponent(location.pathname).match(/^\/@([a-z0-9_]+)\/?$/); return m ? m[1] : null; };
+const isCreate = () => /^\/(crear|create)\/?$/.test(location.pathname);
+const isTerms = () => /^\/(terminos|terms)\/?$/.test(location.pathname);
+const infoPage = (): "dnda" | "token" | "mine" | "settings" | "about" | null => { const p = location.pathname.replace(/\/$/, ""); return p === "/manual-dnda" ? "dnda" : p === "/tokenizacion" ? "token" : p === "/mis-encargos" ? "mine" : p === "/configuracion" || p === "/settings" ? "settings" : p === "/sobre" || p === "/about" || p === "/sobre-adentu" ? "about" : null; };
+const scrollTop = () => window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+const go = (h: string) => { location.hash = h; scrollTop(); };
+
+const RETURN_KEY = "adentu.return";
+const AFTER_GOOGLE_KEY = "adentu.afterGoogle";
+const RESTORE_SCROLL_KEY = "adentu.restoreScroll";
+type ReturnTo = { href: string; scroll: number };
+const pageHref = () => location.pathname + location.search + location.hash;
+const saveReturn = () => { try { sessionStorage.setItem(RETURN_KEY, JSON.stringify({ href: pageHref(), scroll: Math.round(scrollY) })); } catch {} };
+const readReturn = (): ReturnTo | null => { try { return JSON.parse(sessionStorage.getItem(RETURN_KEY) || "null"); } catch { return null; } };
+const restoreReturn = () => {
+  const r = readReturn();
+  try { sessionStorage.removeItem(RETURN_KEY); } catch {}
+  if (!r?.href) return;
+  const goScroll = () => scrollTo({ top: r.scroll || 0, left: 0, behavior: "instant" });
+  const stick = () => { goScroll(); requestAnimationFrame(() => requestAnimationFrame(goScroll)); setTimeout(goScroll, 0); setTimeout(goScroll, 50); setTimeout(goScroll, 150); };
+  if (r.href !== pageHref()) {
+    const url = new URL(r.href, location.origin);
+    if (url.pathname === location.pathname && url.search === location.search) {
+      if (url.hash !== location.hash) location.hash = url.hash;
+      stick();
+      return;
+    }
+    try { sessionStorage.setItem(RESTORE_SCROLL_KEY, String(r.scroll || 0)); } catch {}
+    location.assign(r.href);
+    return;
+  }
+  stick();
+};
+
+// Hidden demo mode for the video: ?demo=1 makes every deadline 2 minutes so the refund can be shown live.
+const DEMO = new URLSearchParams(location.search).get("demo") === "1";
+
+const short = (a: string) => (a ? `${a.slice(0, 4)}…${a.slice(-4)}` : "");
+const emailLocal = (e?: string) => { const s = (e || "").trim(); const i = s.indexOf("@"); return i > 0 ? s.slice(0, i) : ""; };
+/** Visible name: profile, username, Google name, email local part; abbreviated wallet only as last resort. */
+function selfName(me: { profile?: { name?: string } | null; session?: { name?: string; username?: string; email?: string } | null }, signer?: { address?: string } | null, fallback = "") {
+  return (me.profile?.name || me.session?.name || me.session?.username || emailLocal(me.session?.email) || fallback || (signer?.address ? short(signer.address) : "")).trim();
+}
+
+const RAMPS = [
+  { name: "MoneyGram", href: "https://xramps.moneygram.com/", hint: "rampMoneyGram" as const },
+  { name: "Bitso", href: "https://bitso.com/ar", hint: "rampBitso" as const },
+];
+const SHIPPERS = ["DHL Express", "FedEx", "Correo Argentino"] as const;
+type Shipping = "none" | "coordinate";
+function SoonList({ items, tag, hints }: { items: { name: string; href: string; hint?: string }[]; tag: string; hints?: Record<string, string> }) {
+  return (
+    <ul className="soon-list">
+      {items.map((x) => (
+        <li key={x.name}>
+          <a className="soon-item" href={x.href} target="_blank" rel="noreferrer">
+            <span><b>{x.name}</b>{x.hint && hints && hints[x.hint] ? <span className="small"> {hints[x.hint]}</span> : null}</span>
+            <span className="soon-tag">{tag}</span>
+          </a>
+        </li>
+      ))}
+    </ul>
+  );
+}
+function ShipChoice({ t, value, onChange }: { t: any; value: Shipping; onChange: (v: Shipping) => void }) {
+  const withShip = value === "coordinate";
+  return (
+    <div className="ship-block">
+      <p className="label">{t.shipAsk}</p>
+      <div className="ship-choice" role="radiogroup" aria-label={t.shipAsk}>
+        <button type="button" role="radio" aria-checked={!withShip} className={!withShip ? "on" : ""} onClick={() => onChange("none")}>{t.shipNo}</button>
+        <button type="button" role="radio" aria-checked={withShip} className={withShip ? "on" : ""} onClick={() => onChange("coordinate")}>{t.shipYes}</button>
+      </div>
+      {withShip && (
+        <ul className="ship-opts">
+          <li>
+            <button type="button" className="ship-opt on" aria-pressed="true">{t.shipWithArtist}</button>
+          </li>
+          {SHIPPERS.map((name) => (
+            <li key={name}>
+              <button type="button" className="ship-opt soon" disabled>
+                <span>{name}</span>
+                <span className="soon-tag">{t.shipSoon}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+function termsForLetter(base: string, shipping: Shipping, note: string) {
+  return shipping === "coordinate" ? `${base}\n\n${note}` : base;
+}
+const pad = (n: number) => String(n).padStart(4, "0");
+type Demo = { collector: string; artist: string };
+type Log = { step: string; hash: string; at: number };
+const logsKey = (id: number) => `adentu.log.${id}`;
+const getLogs = (id: number): Log[] => JSON.parse(localStorage.getItem(logsKey(id)) || "[]");
+const addLog = (id: number, step: string, hash: string) => localStorage.setItem(logsKey(id), JSON.stringify([...getLogs(id), { step, hash, at: Date.now() }]));
+const LOCAL_ARTIST = "adentu.artist.local.v3";
+
+// ---------- prefs (theme + language), same pattern as lulox.com.ar ----------
+function usePrefs() {
+  const [lang, setLangS] = useState<Lang>(() => (localStorage.getItem("adentu.lang") as Lang) || "es");
+  const [theme, setThemeS] = useState<"light" | "dark">(() => (localStorage.getItem("adentu.theme") as any) || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+  setLangGlobal(lang);
+  useEffect(() => { document.documentElement.lang = lang; }, [lang]);
+  // the switch wins over the OS: class, color-scheme (only light|dark, so mobile browsers don't auto-darken), meta color-scheme, and the PWA bar
+  useEffect(() => {
+    const h = document.documentElement;
+    h.classList.toggle("dark", theme === "dark");
+    h.style.colorScheme = theme === "dark" ? "only dark" : "only light";
+    document.querySelector('meta[name="color-scheme"]')?.setAttribute("content", theme);
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme === "dark" ? "#0B0B0B" : "#F5F5F3");
+  }, [theme]);
+  useEffect(() => {
+    if (localStorage.getItem("adentu.theme")) return;
+    const mq = matchMedia("(prefers-color-scheme: dark)");
+    const f = () => setThemeS(mq.matches ? "dark" : "light");
+    mq.addEventListener("change", f); return () => mq.removeEventListener("change", f);
+  }, []);
+  return {
+    lang, theme,
+    setLang: (l: Lang) => { localStorage.setItem("adentu.lang", l); setLangS(l); },
+    setTheme: (t: "light" | "dark") => { localStorage.setItem("adentu.theme", t); setThemeS(t); },
+  };
+}
+
+function useProfile(slug: string | null, tick: number) {
+  const [remote, setRemote] = useState<API.ProfileView | null | undefined>(undefined);
+  const [local, setLocal] = useState<Partial<Artist> | null>(() => JSON.parse(localStorage.getItem(LOCAL_ARTIST) || "null"));
+  useEffect(() => { if (!slug) return; API.getProfile(slug).then(setRemote).catch(() => setRemote(null)); }, [slug, tick]);
+  const isKatho = slug === KATHO_SLUG;
+  const published: API.ProfileView | null = remote === undefined ? (isKatho ? { ...KATHO, canEdit: false, hasGoogle: true } : null) : remote;
+  const artist: Artist | null = published ? { ...published, ...(isKatho && local ? local : {}) } : null;
+  const saveLocal = (v: Partial<Artist> | null) => { if (v) localStorage.setItem(LOCAL_ARTIST, JSON.stringify(v)); else localStorage.removeItem(LOCAL_ARTIST); setLocal(v); };
+  return { artist, published, loading: remote === undefined && !isKatho, local: isKatho ? local : null, saveLocal, isKatho };
+}
+
+export default function App() {
+  const prefs = usePrefs();
+  const t: T = DICTS[prefs.lang];
+  LOCALE = prefs.lang === "en" ? "en-US" : "es-AR";
+  const [sub, setSub] = useState<Sub>(parseSub());
+  useEffect(() => {
+    const f = () => {
+      setSub(parseSub());
+      // App routes (#/encargar, #/encargo, #/certificado, #/artista, #/) open at the top.
+      // Intentional anchors (#encargar, #contacto, #resenas, #dinero, #regalias) keep their own scroll.
+      if (location.hash.startsWith("#/")) {
+        scrollTop();
+        requestAnimationFrame(scrollTop);
+      }
+    };
+    addEventListener("hashchange", f);
+    return () => removeEventListener("hashchange", f);
+  }, []);
+  useEffect(() => { if (location.hash.startsWith("#/")) scrollTop(); }, []);
+  const create = isCreate();
+  const terms = isTerms();
+  const info = infoPage();
+  // "/" is the landing. Old links like "/#/encargo/12" keep working: they open on the featured profile.
+  const landing = !create && !terms && !info && !pathSlug() && location.pathname.replace(/\/$/, "") === "";
+  if (landing && /^#\/./.test(location.hash)) { location.replace(`/@${KATHO_SLUG}${location.search}${location.hash}`); }
+  const slug = create || terms || info || landing ? null : pathSlug() || KATHO_SLUG;
+
+  const [demo, setDemo] = useState<Demo | null>(() => JSON.parse(localStorage.getItem("adentu.demo") || "null"));
+  const [role, setRole] = useState<"collector" | "artist">(() => (localStorage.getItem("adentu.role") as any) || "collector");
+  const [wallet, setWallet] = useState<S.Signer | null>(null);
+  const [toast, setToast] = useState<{ msg: string; hash?: string; err?: boolean } | null>(null);
+  const [busy, setBusy] = useState("");
+  const [tick, setTick] = useState(0);
+  const [enterOpen, setEnterOpen] = useState(false);
+  const [afterGoogle, setAfterGoogle] = useState(() => { try { return sessionStorage.getItem(AFTER_GOOGLE_KEY) === "1"; } catch { return false; } });
+  const [meState, setMe] = useState<API.Me>({ session: null, profile: null });
+  const refresh = () => setTick((x) => x + 1);
+  const P = useProfile(slug, tick);
+  const openLogin = (open: boolean) => { if (open) saveReturn(); setEnterOpen(open); };
+  useEffect(() => { API.me().then(setMe).catch(() => {}); }, [tick]);
+  useLayoutEffect(() => {
+    try {
+      const raw = sessionStorage.getItem(RESTORE_SCROLL_KEY);
+      if (raw == null) return;
+      sessionStorage.removeItem(RESTORE_SCROLL_KEY);
+      const y = +raw;
+      const goY = () => scrollTo({ top: y, left: 0, behavior: "instant" });
+      goY(); requestAnimationFrame(goY); setTimeout(goY, 50);
+    } catch {}
+  }, []);
+  // Google / password accounts: the embedded wallet (signed by the Worker) becomes the signer.
+  useEffect(() => {
+    const s = meState.session;
+    if (s && (s.kind === "google" || s.kind === "password") && s.address) { if (wallet?.address !== s.address) setWallet(API.embeddedSigner(s.address)); }
+    else if (wallet?.kind === "embedded") setWallet(null);
+  }, [meState.session?.address, meState.session?.kind]);
+
+  const signer: S.Signer | null = useMemo(() => wallet ?? (demo ? S.localSigner(role === "collector" ? demo.collector : demo.artist) : null), [wallet, demo, role]);
+  const demoAddrs = useMemo(() => demo ? { collector: Keypair.fromSecret(demo.collector).publicKey(), artist: Keypair.fromSecret(demo.artist).publicKey() } : null, [demo]);
+  const mine = useMemo(() => [wallet?.address, demoAddrs?.collector, demoAddrs?.artist].filter(Boolean) as string[], [wallet, demoAddrs]);
+  const artistName = P.artist?.name || t.artist;
+  const artistAddrs = useMemo(() => [P.artist?.address, ...(P.isKatho ? [KATHO.address, demoAddrs?.artist] : [])].filter(Boolean) as string[], [P.artist?.address, P.isKatho, demoAddrs]);
+  const [names, setNames] = useState<Record<string, string>>({});
+  const resolve = (a: string) => { if (names[a] !== undefined) return; setNames((n) => ({ ...n, [a]: "" })); API.byAddress(a).then((r) => r && setNames((n) => ({ ...n, [a]: r.name }))); };
+  const nameOf = (a: string) => (artistAddrs.includes(a) ? artistName : mine.includes(a) ? (t === DICTS.en ? "you" : "vos") : names[a] || t.aCollector);
+
+  const run = useCallback(async (label: string, fn: () => Promise<any>) => {
+    setBusy(label); setToast(null);
+    try { const r = await fn(); refresh(); return r; }
+    catch (e: any) { setToast({ msg: EscrowError.is(e) ? err(e.code) : e?.message || String(e), err: true }); }
+    finally { setBusy(""); }
+  }, []);
+  const pickRole = (r: "collector" | "artist") => { setRole(r); localStorage.setItem("adentu.role", r); };
+  // Hidden paths for the walkthrough and scripts (then dropped from the URL):
+  //   ?invitado=1  — set up testnet guest wallets with funds (no visible "try without an account")
+  //   ?cuenta=artista|coleccionista — switch role
+  useEffect(() => {
+    const u = new URL(location.href);
+    const guest = u.searchParams.get("invitado") === "1" || u.searchParams.get("guest") === "1";
+    const c = u.searchParams.get("cuenta");
+    if (c === "artista" || c === "artist") pickRole("artist");
+    else if (c === "coleccionista" || c === "collector") pickRole("collector");
+    if (!guest && !c) return;
+    u.searchParams.delete("cuenta");
+    u.searchParams.delete("invitado");
+    u.searchParams.delete("guest");
+    const q = u.searchParams.toString();
+    history.replaceState(null, "", u.pathname + (q ? `?${q}` : "") + u.hash);
+    if (guest && !localStorage.getItem("adentu.demo")) setupDemo(false);
+  }, [demo]);
+
+  const setupDemo = (asArtist = false) => run(t.preparingTest, async () => {
+    const d: Demo = { collector: Keypair.random().secret(), artist: Keypair.random().secret() };
+    const c = S.localSigner(d.collector), a = S.localSigner(d.artist);
+    await Promise.all([S.fundWithFriendbot(c.address), S.fundWithFriendbot(a.address)]);
+    await Promise.all([S.ensureTrustline(c), S.ensureTrustline(a)]);
+    localStorage.setItem("adentu.demo", JSON.stringify(d)); setDemo(d); setWallet(null); localStorage.removeItem("adentu.wallet"); pickRole(asArtist ? "artist" : "collector");
+    const h = await S.requestUsdc(c.address);
+    setToast({ msg: t.readyTest, hash: h });
+  });
+  const connect = () => setupDemo(false);
+  const prepare = () => run(t.preparing, async () => {
+    if (!signer) return;
+    await S.fundWithFriendbot(signer.address).catch(() => {});
+    await S.ensureTrustline(signer);
+    setToast({ msg: t.sentUsdc, hash: await S.requestUsdc(signer.address) });
+  });
+  const signIn = () => run(t.signingIn, async () => { if (signer) await API.loginWallet(signer); setEnterOpen(false); });
+  // Guest wallets can sign quietly, so the bell works for ?invitado=1 / ?cuenta=artista.
+  useEffect(() => {
+    if (!demo || !signer || meState.session?.address === signer.address) return;
+    let cancel = false;
+    API.loginWallet(signer).then(() => API.me()).then((m) => { if (!cancel) setMe(m); }).catch(() => {});
+    return () => { cancel = true; };
+  }, [demo, signer?.address, role]);
+  const signOut = () => run("…", async () => { await API.logout(); setWallet(null); localStorage.removeItem("adentu.wallet"); setMe({ session: null, profile: null }); });
+  // first sign-in with an embedded wallet: create the account on testnet, open the dollar line and load FAUCET_LOAD_USDC of test money
+  const readyEmbedded = async (address: string) => {
+    const sg = API.embeddedSigner(address);
+    setWallet(sg); localStorage.removeItem("adentu.wallet"); setEnterOpen(false);
+    const bal = await S.usdcBalance(address);
+    if (bal === null || bal === -1) {
+      setBusy(t.settingUpAccount);
+      await S.fundWithFriendbot(address).catch(() => {});
+      await S.ensureTrustline(sg);
+      await S.requestUsdc(address).catch(() => {});
+      setToast({ msg: t.accountReady });
+    }
+  };
+  const takeSession = async () => { try { const m = await API.me(); setMe(m); return m; } catch { return null; } };
+  const loginPassword = (u: string, pw: string, mode: "signin" | "signup") => run(mode === "signup" ? t.creatingAccount : t.signingIn, async () => { const r = await API.loginPassword(u, pw, mode); await takeSession(); await readyEmbedded(r.address); });
+  const loginGoogle = (credential: string) => run(t.signingIn, async () => {
+    const r: any = await API.loginGoogle(credential);
+    const me = await takeSession();
+    await readyEmbedded(r.address);
+    if (me && !me.profile) {
+      try { sessionStorage.setItem(AFTER_GOOGLE_KEY, "1"); } catch {}
+      setAfterGoogle(true);
+    }
+  });
+  // No browser wallet: guests get test accounts kept in this browser; everything on chain is signed by the operator.
+  const loginKit = () => run(t.preparingTest, async () => { setEnterOpen(false); await setupDemo(false); });
+  const loginFreighter = loginKit;
+  const ctx = { t, lang: prefs.lang, signer, wallet, demo: demoAddrs, role, pickRole, setupDemo, connect, prepare, busy, tick, run, setToast, mine, nameOf, resolve, P, artistName, me: meState, signIn, enterOpen, setEnterOpen: openLogin, signOut };
+
+  return (
+    <div className="paper">
+      <header className="top">
+        <a className="logo" href="/"><AdentuMark className="logo-mark" />Adentu</a>
+        <Controls {...ctx} prefs={prefs} signOut={signOut} leaveDemo={() => { localStorage.removeItem("adentu.demo"); setDemo(null); }} switchAccount={() => { signOut(); localStorage.removeItem("adentu.demo"); setDemo(null); openLogin(true); }} />
+      </header>
+      {enterOpen && !meState.session && <LoginModal {...ctx} toast={toast} clearToast={() => setToast(null)} loginPassword={loginPassword} loginGoogle={loginGoogle} loginFreighter={loginFreighter} loginKit={loginKit} onClose={() => setEnterOpen(false)} />}
+      {afterGoogle && meState.session && !meState.profile && <AfterLogin t={t} onCreate={() => { try { sessionStorage.removeItem(AFTER_GOOGLE_KEY); } catch {} setAfterGoogle(false); location.href = "/crear"; }} onExplore={() => { try { sessionStorage.removeItem(AFTER_GOOGLE_KEY); } catch {} setAfterGoogle(false); restoreReturn(); }} />}
+      {toast && (
+        <div className={`note ${toast.err ? "err" : ""}`} role="status">
+          <span>{toast.msg}</span>
+          {toast.hash && <a href={txLink(toast.hash)} target="_blank" rel="noreferrer">{t.seeExpert}</a>}
+          <button className="x" onClick={() => setToast(null)} aria-label={t.close}>×</button>
+        </div>
+      )}
+      {busy && <div className="note busy" role="status"><span className="dots" />{busy}</div>}
+      <main>
+        {landing ? <Landing {...ctx} /> : terms ? <Terms t={t} /> : info === "about" ? <About t={t} /> : info === "settings" ? <Settings {...ctx} /> : info === "dnda" ? <DndaManual t={t} /> : info === "token" ? <Tokenization t={t} /> : info === "mine" ? <Mine {...ctx} /> : create ? <Create {...ctx} /> : !P.artist ? (
+          <section className="sheet"><p className="mono">{P.loading ? t.loading : t.notFoundProfile}</p>{!P.loading && <a href="/">{t.back}</a>}</section>
+        ) : (<>
+          {sub.page === "perfil" && <Profile {...ctx} />}
+          {sub.page === "encargar" && <Letter typeId={sub.type} {...ctx} />}
+          {sub.page === "encargo" && <Ticket id={sub.id} {...ctx} />}
+          {sub.page === "cert" && <Cert id={sub.id} {...ctx} />}
+          {sub.page === "artista" && <Editor {...ctx} />}
+        </>)}
+      </main>
+      <footer className="foot">
+        <div className="foot-line">
+          <nav className="foot-info" aria-label={t.footProject}>
+            <span>{t.footer}</span>
+            <a href="/sobre">{t.aboutLink}</a>
+            <a href="https://github.com/luloxi/adentu-hedera" target="_blank" rel="noreferrer">{t.code} ↗</a>
+            <a href="/terminos">{t.termsLink}</a>
+            <a href="/tokenizacion">{t.footToken}</a>
+          </nav>
+          <nav className="foot-actions" aria-label={t.footAccount}>
+            <a href="/crear">{t.createProfile}</a>
+            <a href="/mis-encargos">{t.myCommissions}</a>
+          </nav>
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+// ---------- header controls (copied from lulox.com.ar: language flags, theme swatches, avatar) ----------
+const FlagAR = () => (<svg viewBox="0 0 16 16" aria-hidden><rect width="16" height="16" fill="#74ACDF" /><rect y="5.2" width="16" height="5.6" fill="#fff" /><circle cx="8" cy="8" r="1.55" fill="#F6B40E" /><circle cx="8" cy="8" r=".85" fill="#DB7A00" /></svg>);
+const FlagUS = () => (<svg viewBox="0 0 16 16" aria-hidden><rect width="16" height="16" fill="#fff" />{[0, 2.46, 4.92, 7.38, 9.85, 12.31, 14.77].map((y) => <rect key={y} y={y} width="16" height="1.23" fill="#B22234" />)}<rect width="7.2" height="7.6" fill="#3C3B6E" /><g fill="#fff">{[[1.4, 1.4], [3.6, 1.4], [5.8, 1.4], [2.5, 2.8], [4.7, 2.8], [1.4, 4.2], [3.6, 4.2], [5.8, 4.2], [2.5, 5.6], [4.7, 5.6]].map(([x, y]) => <circle key={`${x}${y}`} cx={x} cy={y} r=".45" />)}</g></svg>);
+
+function InboxBell({ t, me, tick }: any) {
+  const [open, setOpen] = useState(false);
+  const [box, setBox] = useState<API.Inbox | null>(null);
+  const ref = useRef<HTMLDivElement>(null);
+  const load = () => API.getInbox().then(setBox).catch(() => setBox(null));
+  useEffect(() => { if (me.session?.address) load(); else setBox(null); }, [me.session?.address, tick]);
+  useEffect(() => {
+    if (!me.session?.address) return;
+    const i = setInterval(load, 25000);
+    return () => clearInterval(i);
+  }, [me.session?.address]);
+  useEffect(() => {
+    if (!open) return;
+    const d = (e: PointerEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
+    const k = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("pointerdown", d); document.addEventListener("keydown", k);
+    return () => { document.removeEventListener("pointerdown", d); document.removeEventListener("keydown", k); };
+  }, [open]);
+  if (!me.session?.address) return null;
+  const unread = box?.unread || 0;
+  return (
+    <div className="bell" ref={ref}>
+      <button type="button" className="bell-btn" aria-label={t.notifBell} aria-expanded={open} onClick={() => setOpen((o: boolean) => !o)}>
+        <svg viewBox="0 0 24 24" aria-hidden fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2c0 .5-.2 1-.6 1.4L4 17h5" />
+          <path d="M9.5 17a2.5 2.5 0 0 0 5 0" />
+        </svg>
+        {unread > 0 && <span className="bell-count">{unread > 9 ? "9+" : unread}</span>}
+      </button>
+      {open && (
+        <div className="bell-list" role="menu">
+          {!box?.items.length && <p className="small">{t.notifEmpty}</p>}
+          {box?.items.map((it) => (
+            <a key={it.id} role="menuitem" className={`bell-item${it.read ? "" : " unread"}`} href={it.href} onClick={() => { API.readInbox({ id: it.id }).then(setBox).catch(() => {}); setOpen(false); }}>
+              <b>{(t.notifKind && t.notifKind[it.kind]) || it.kind}</b>
+              <span>{it.title}</span>
+            </a>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Controls({ t, prefs, me, signer, signOut, busy, setEnterOpen, demo, wallet, role, pickRole, P, artistName, prepare, tick, leaveDemo, switchAccount }: any) {
+  const [open, setOpen] = useState(false);
+  const [bal, setBal] = useState<number | null | undefined>(undefined);
+  useEffect(() => { setBal(undefined); if (signer && open) S.usdcBalance(signer.address).then(setBal); }, [signer?.address, tick, open]);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const d = (e: PointerEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
+    const k = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("pointerdown", d); document.addEventListener("keydown", k);
+    return () => { document.removeEventListener("pointerdown", d); document.removeEventListener("keydown", k); };
+  }, [open]);
+  const sess = me.session;
+  const who = selfName(me, signer, demo ? (role === "artist" ? artistName : "") : "");
+  const initial = (who || "·").charAt(0).toUpperCase();
+  return (
+    <aside className="cp">
+      <div className="cp-lang" role="group" aria-label={t.langLabel}>
+        <span className="cp-label">{t.langLabel}</span>
+        <div className="cp-row">
+          {([["es", "Español", FlagAR], ["en", "English", FlagUS]] as const).map(([code, label, F]) => (
+            <button key={code} type="button" aria-pressed={prefs.lang === code} aria-label={label} title={label} className={`cp-btn${prefs.lang === code ? " on" : ""}`} onClick={() => prefs.setLang(code)}><span className="cp-chip"><F /></span></button>
+          ))}
+        </div>
+      </div>
+      <div className="cp-theme" role="group" aria-label={t.themeLabel}>
+        <span className="cp-label">{t.themeLabel}</span>
+        <div className="cp-row">
+          <button type="button" aria-pressed={prefs.theme === "dark"} aria-label={t.dark} title={t.dark} className={`cp-btn${prefs.theme === "dark" ? " on" : ""}`} onClick={() => prefs.setTheme("dark")}><span className="cp-chip sw-dark" /></button>
+          <button type="button" aria-pressed={prefs.theme === "light"} aria-label={t.light} title={t.light} className={`cp-btn${prefs.theme === "light" ? " on" : ""}`} onClick={() => prefs.setTheme("light")}><span className="cp-chip sw-light" /></button>
+        </div>
+      </div>
+      <InboxBell t={t} me={me} tick={tick} />
+      {sess || signer ? (
+        <div className="pm" ref={ref}>
+          <button type="button" className="pm-avatar" aria-label={t.account} title={t.account} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+            {me.profile?.avatar ? <img src={me.profile.avatar} alt="" width={36} height={36} /> : <span aria-hidden>{initial}</span>}
+          </button>
+          {open && (
+            <div className="pm-menu" role="menu" onClick={(e) => { if ((e.target as HTMLElement).closest("a,button")) setOpen(false); }}>
+              <p className="pm-who">{who}</p>
+              {me.profile ? (<>
+                <a role="menuitem" className="pm-item" href={`/@${me.profile.slug}`}>{t.myProfile}</a>
+                <a role="menuitem" className="pm-item" href={`/@${me.profile.slug}#/artista`}>{t.editProfile}</a>
+              </>) : <a role="menuitem" className="pm-item" href="/crear">{t.createProfile}</a>}
+              <a role="menuitem" className="pm-item" href="/mis-encargos">{t.myCommissions}</a>
+              {signer && <div className="pm-bal"><span>{t.balanceLabel} <b>{bal === undefined ? "…" : bal === null || bal === -1 ? t.noUsdc : money(bal)}</b></span><a className="small" href="/configuracion">{t.balDetail}</a></div>}
+              {signer && <button role="menuitem" className="pm-item faucet" disabled={!!busy} onClick={prepare}>{t.addTestFunds}</button>}
+              <a role="menuitem" className="pm-item" href="/configuracion#dinero">{t.withdrawBank}</a>
+              <a role="menuitem" className="pm-item" href="/configuracion">{t.settings}</a>
+              <button role="menuitem" className="pm-item" onClick={switchAccount}>{t.switchAccount}</button>
+              <button role="menuitem" className="pm-item" onClick={() => { if (sess) signOut(); if (demo) leaveDemo(); }}>{t.logout}</button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <button className="cp-login" disabled={!!busy} onClick={() => setEnterOpen(true)}>{t.login}</button>
+      )}
+    </aside>
+  );
+}
+
+
+let LOCALE = "es-AR";
+/** The artist's own text for a profile slot, or the first-person default in the UI language. */
+const copyOf = (a: Artist, t: T) => (k: CopyKey) => a.copy?.[k]?.trim() || t.pcopy[k];
+const fmt = (n: number) => n.toLocaleString(LOCALE, { maximumFractionDigits: 2 });
+const money = (n: number) => (LOCALE === "en-US" ? `$${fmt(n)}` : `US$ ${fmt(n)}`);
+const usd = (u: bigint | number) => money(S.fromUnits(u));
+const fecha = (d: Date) => d.toLocaleDateString(LOCALE, { day: "numeric", month: "long", year: "numeric" });
+const hora = (d: Date) => d.toLocaleString(LOCALE, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+
+function Profile(ctx: any) {
+  const { t, lang, P, mine, tick, signer, nameOf, artistName } = ctx;
+  LOCALE = lang === "en" ? "en-US" : "es-AR";
+  const a: Artist = P.artist;
+  const cp = copyOf(a, t);
+  const collector = a.kind === "collector";
+  const [zoom, setZoom] = useState<number | null>(null);
+  useEffect(() => { document.title = `${a.name} · Adentu`; }, [a.name]);
+  useEffect(() => {
+    if (location.hash !== "#contacto") return;
+    const go = () => document.getElementById("contacto")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    go(); const t = setTimeout(go, 50); return () => clearTimeout(t);
+  }, [a.slug]);
+  useEffect(() => {
+    if (zoom === null) return;
+    document.documentElement.classList.add("lb-open");
+    const k = (e: KeyboardEvent) => { if (e.key === "Escape") setZoom(null); if (e.key === "ArrowRight") setZoom((z) => (z! + 1) % a.works.length); if (e.key === "ArrowLeft") setZoom((z) => (z! - 1 + a.works.length) % a.works.length); };
+    addEventListener("keydown", k); return () => { removeEventListener("keydown", k); document.documentElement.classList.remove("lb-open"); };
+  }, [zoom]);
+  return (
+    <>
+      <section className="hero">
+        <div className="sun" aria-hidden /><div className="band" aria-hidden /><div className="star" aria-hidden>★</div>
+        <div className="hero-in">
+          {a.avatar ? <img className="avatar" src={a.avatar} alt={a.name} width={168} height={168} /> : <span className="avatar initial" aria-hidden>{a.name.charAt(0)}</span>}
+          <div>
+            <h1>{a.name}</h1>
+            <p className="sub">{[a.tagline, a.place].filter(Boolean).join(" · ")}</p>
+          </div>
+        </div>
+        <div className="hero-actions"><FollowButton {...ctx} slug={a.slug} /><ShareButton t={t} name={a.name} url={`${location.origin}/@${a.slug}`} /></div>
+        {(a.bio || a.awards.length > 0) && <div className="hero-about">
+          <h2 className="h">{cp("aboutTitle")}</h2>
+          {a.bio && <p className="bio">{a.bio}</p>}
+          {a.awards.length > 0 && <ul className="awards">{a.awards.map((w) => <li key={w}>✦ {w}</li>)}</ul>}
+        </div>}
+      </section>
+
+      {!collector && (
+        <section className="block commission-cta">
+          <a className="commission-go" href="#encargar">
+            <span>
+              <b>{cp("commissionTitle")}</b>
+              <span className="small">{cp("commissionSub")}</span>
+            </span>
+            <span className="arrow" aria-hidden>↓</span>
+          </a>
+        </section>
+      )}
+
+      <section className="block linkhub" id="contacto" aria-label="Links">
+        {a.portfolio && (
+          <a className="biglink portfolio" href={a.portfolio.url} target="_blank" rel="noreferrer">
+            <span className="label">{t.portfolio}</span>
+            <b>{a.portfolio.url.replace(/^https?:\/\//, "").replace(/\/$/, "")}</b>
+            {a.portfolio.note && <span className="small">{a.portfolio.note}</span>}
+            <span className="arrow" aria-hidden>↗</span>
+          </a>
+        )}
+        {a.links.length > 0 && <ul className="linklist">
+          {a.links.map((l) => <li key={l.url}><a className="biglink" href={l.url} target="_blank" rel="noreferrer"><b>{l.label}</b><span className="small">{l.handle}</span><span className="arrow" aria-hidden>↗</span></a></li>)}
+        </ul>}
+      </section>
+
+      {a.works.length > 0 && <section className="block">
+        <h2 className="h">{collector ? (a.copy?.featuredTitle?.trim() || t.collectionTitle) : cp("featuredTitle")}</h2>
+        {a.works.some((w) => w.certified) && <p className="lede">{cp("featuredLede")}</p>}
+        <div className="gallery">
+          {a.works.map((w, i) => (
+            <button key={w.src + i} className="work" onClick={() => setZoom(i)} aria-label={t.see(w.title)}>
+              <img src={w.src} alt={w.title} loading="lazy" />
+              <span className="cap">{w.title}{w.certified && <span className="seal-tag">{t.certifiedTag}</span>}</span>
+            </button>
+          ))}
+        </div>
+      </section>}
+
+      {!collector && <section className="block" id="encargar">
+        <h2 className="h">{cp("commissionTitle")}</h2>
+        <p className="lede">{cp("commissionLede")} {t.certBornA}<CertTip t={t} />.</p>
+        <div className="types">
+          {a.types.map((ty: CommissionType) => (
+            <a key={ty.id} className={`type ${ty.color}`} href={`#/encargar/${ty.id}`}>
+              {ty.img ? <img className="type-photo" src={ty.img} alt="" loading="lazy" /> : null}
+              <div className="type-body">
+                <span className="label">{ty.medium}</span>
+                <h3>{ty.name}</h3>
+                <p>{ty.blurb}</p>
+                <dl className="terms">
+                  <div><dt>{t.value}</dt><dd>{money(ty.priceUsdc)}</dd></div>
+                  <div><dt>{t.payment}</dt><dd>{t.in4} <AdentuMark className="seal-mark" /></dd></div>
+                  <div><dt>{t.delivery}</dt><dd>{t.days(ty.deliveryDays)}</dd></div>
+                </dl>
+                <span className="go">{t.commissionCta}</span>
+              </div>
+            </a>
+          ))}
+        </div>
+      </section>}
+
+      <PastCommissions t={t} lang={lang} slug={a.slug} artistAddress={a.address} signer={signer} tick={tick} />
+
+      {!collector && a.donation.enabled && <Donate {...ctx} />}
+
+
+      {signer && <Letters mine={mine} tick={tick} nameOf={nameOf} t={t} artistName={artistName} />}
+
+      {zoom !== null && (
+        <div className="lightbox" onClick={() => setZoom(null)} role="dialog" aria-label={a.works[zoom].title}>
+          <figure onClick={(e) => e.stopPropagation()}>
+            <ZoomImg key={zoom} src={fullSrc(a.works[zoom].src)} alt={a.works[zoom].title} />
+            <figcaption><b>{a.works[zoom].title}</b>{a.works[zoom].detail && <span>{a.works[zoom].detail}</span>}</figcaption>
+            <div className="lb-nav">
+              <button className="chip" onClick={() => setZoom((zoom - 1 + a.works.length) % a.works.length)}>{t.prev}</button>
+              <button className="chip" onClick={() => setZoom(null)}>{t.closeLc}</button>
+              <button className="chip" onClick={() => setZoom((zoom + 1) % a.works.length)}>{t.next}</button>
+            </div>
+          </figure>
+        </div>
+      )}
+    </>
+  );
+}
+
+// demo works are vector files: the same file is the best resolution
+function fullSrc(src: string) {
+  return src;
+}
+
+// zoomable image: pinch and double tap on phones; wheel and click on computers; drag to pan when zoomed
+function ZoomImg({ src, alt }: { src: string; alt: string }) {
+  const stage = useRef<HTMLDivElement>(null);
+  const img = useRef<HTMLImageElement>(null);
+  const v = useRef({ s: 1, x: 0, y: 0 });
+  const [, force] = useState(0);
+  const ptrs = useRef(new Map<number, { x: number; y: number }>());
+  const g = useRef({ moved: false, lastTap: 0, pinch: 0, sx: 0, sy: 0 });
+  const MAX = 6;
+  const clamp = (s: number, x: number, y: number) => {
+    const st = stage.current!.getBoundingClientRect(), im = img.current!;
+    const fit = Math.min(st.width / (im.naturalWidth || st.width), st.height / (im.naturalHeight || st.height));
+    const w = (im.naturalWidth || st.width) * fit * s, h = (im.naturalHeight || st.height) * fit * s;
+    const mx = Math.max(0, (w - st.width) / 2), my = Math.max(0, (h - st.height) / 2);
+    return { s, x: Math.min(mx, Math.max(-mx, x)), y: Math.min(my, Math.max(-my, y)) };
+  };
+  const set = (n: { s: number; x: number; y: number }) => { v.current = clamp(n.s, n.x, n.y); force((k) => k + 1); };
+  // zoom to scale s2 keeping the point (cx, cy) (screen coords) still
+  const zoomAt = (s2: number, cx: number, cy: number) => {
+    const st = stage.current!.getBoundingClientRect();
+    const px = cx - (st.left + st.width / 2), py = cy - (st.top + st.height / 2);
+    const { s, x, y } = v.current; s2 = Math.min(MAX, Math.max(1, s2));
+    if (s2 === 1) return set({ s: 1, x: 0, y: 0 });
+    set({ s: s2, x: px - (px - x) * (s2 / s), y: py - (py - y) * (s2 / s) });
+  };
+  useEffect(() => {
+    const el = stage.current!;
+    const wheel = (e: WheelEvent) => { e.preventDefault(); zoomAt(v.current.s * Math.exp(-e.deltaY * 0.0015), e.clientX, e.clientY); };
+    el.addEventListener("wheel", wheel, { passive: false });
+    return () => el.removeEventListener("wheel", wheel);
+  }, []);
+  const down = (e: React.PointerEvent) => {
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    ptrs.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    g.current.moved = false; g.current.sx = e.clientX; g.current.sy = e.clientY;
+    if (ptrs.current.size === 2) { const [p, q] = [...ptrs.current.values()]; g.current.pinch = Math.hypot(p.x - q.x, p.y - q.y); }
+  };
+  const move = (e: React.PointerEvent) => {
+    const prev = ptrs.current.get(e.pointerId); if (!prev) return;
+    const cur = { x: e.clientX, y: e.clientY };
+    if (Math.hypot(cur.x - g.current.sx, cur.y - g.current.sy) > 6) g.current.moved = true;
+    ptrs.current.set(e.pointerId, cur);
+    if (ptrs.current.size === 2) {
+      const [p, q] = [...ptrs.current.values()]; const d = Math.hypot(p.x - q.x, p.y - q.y);
+      if (g.current.pinch) zoomAt(v.current.s * (d / g.current.pinch), (p.x + q.x) / 2, (p.y + q.y) / 2);
+      g.current.pinch = d; g.current.moved = true;
+    } else if (v.current.s > 1) set({ ...v.current, x: v.current.x + cur.x - prev.x, y: v.current.y + cur.y - prev.y });
+  };
+  const up = (e: React.PointerEvent) => {
+    ptrs.current.delete(e.pointerId);
+    if (ptrs.current.size < 2) g.current.pinch = 0;
+    if (g.current.moved || ptrs.current.size) return;
+    const toggle = () => v.current.s > 1 ? set({ s: 1, x: 0, y: 0 }) : zoomAt(2.5, e.clientX, e.clientY);
+    if (e.pointerType === "mouse") return toggle();
+    const now = Date.now();
+    if (now - g.current.lastTap < 320) { g.current.lastTap = 0; toggle(); } else g.current.lastTap = now;
+  };
+  const { s, x, y } = v.current;
+  return (
+    <div ref={stage} className={"zoom-stage" + (s > 1 ? " zoomed" : "")} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} data-scale={s.toFixed(2)}>
+      <img ref={img} src={src} alt={alt} draggable={false} style={{ transform: `translate(${x}px, ${y}px) scale(${s})` }} />
+    </div>
+  );
+}
+
+function Donate({ t, P, signer, run, setToast, busy, setupDemo, connect, artistName, setEnterOpen }: any) {
+  const a: Artist = P.artist;
+  const [free, setFree] = useState("");
+  const [board, setBoard] = useState<API.Donor[] | null>(null);
+  useEffect(() => {
+    let off = false;
+    API.donations(a.slug).then((r) => { if (!off) setBoard(r.donors); }).catch(() => { if (!off) setBoard([]); });
+    return () => { off = true; };
+  }, [a.slug]);
+  const give = (amount: number) => {
+    if (!(amount > 0) || amount > 50) return setToast({ msg: t.pickAmount, err: true });
+    if (signer.address === a.address) return setToast({ msg: t.ownAccount, err: true });
+    run(t.sendingDonation, async () => {
+      const h = await S.donate(signer, a.address, amount);
+      setToast({ msg: t.thanks(fmt(amount), artistName), hash: h });
+      setFree("");
+      try { await API.recordDonation(h); } catch {}
+      try { setBoard((await API.donations(a.slug)).donors); } catch {}
+    });
+  };
+  return (
+    <section className="block">
+      <div className="sheet donate">
+        <p className="label">{t.supportArt}</p>
+        <h2 className="h">{copyOf(P.artist, t)("donateTitle")}</h2>
+        <p>{copyOf(P.artist, t)("donateText")}</p>
+        {signer ? (
+          <div className="donate-row">
+            <button className="btn ink" disabled={!!busy} onClick={() => give(+a.donation.suggestedUsdc)}>{t.donate(fmt(+a.donation.suggestedUsdc))}</button>
+            <form className="free" onSubmit={(e) => { e.preventDefault(); give(Number(free.replace(",", "."))); }}>
+              <label className="sr" htmlFor="free">{t.otherAmount}</label>
+              <input id="free" inputMode="decimal" placeholder={t.otherAmount} value={free} onChange={(e) => setFree(e.target.value)} />
+              <button className="btn" disabled={!!busy || !free}>{t.donateBtn}</button>
+            </form>
+          </div>
+        ) : (
+          <div className="enter">
+            <button className="btn ink" disabled={!!busy} onClick={() => setEnterOpen(true)}>{t.login}</button>
+          </div>
+        )}
+        {board && (
+          <div className="donate-board">
+            <h3>{t.boardTitle}</h3>
+            {board.length === 0 ? <p className="small">{t.boardEmpty}</p> : (
+              <ol>
+                {board.map((d) => {
+                  const href = d.slug ? `/@${d.slug}` : txLink(d.hash);
+                  const label = d.name || (d.slug ? `@${d.slug}` : short(d.address));
+                  return (
+                    <li key={d.hash} className={d.rank <= 3 ? `r${d.rank}` : undefined}>
+                      <a href={href} target={d.slug ? undefined : "_blank"} rel={d.slug ? undefined : "noreferrer"}>
+                        <span className="rank mono">{d.rank}</span>
+                        <span className="name">{label}</span>
+                        <span className="amt">{money(d.amount)}</span>
+                      </a>
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+            <p className="small hint">{t.boardHint}</p>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function Letters({ mine, tick, nameOf, t, artistName }: any) {
+  const [items, setItems] = useState<S.Commission[] | null>(null);
+  useEffect(() => {
+    let off = false;
+    (async () => {
+      const ids = await escrow.recentIds(30);
+      const res = await Promise.all(ids.map((i) => escrow.get(i).catch(() => null)));
+      if (!off) setItems((res.filter(Boolean) as S.Commission[]).filter((c) => mine.includes(c.collector) || mine.includes(c.artist)));
+    })().catch(() => setItems([]));
+    return () => { off = true; };
+  }, [tick, mine.join()]);
+  if (!items || items.length === 0) return null;
+  return (
+    <section className="block">
+      <h2 className="h">{t.yourCommissions}</h2>
+      <ul className="envelopes">
+        {items.map((c) => (
+          <li key={c.id}><a href={`#/encargo/${c.id}`}>
+            <span className="mono small">N.º {pad(c.id)}</span>
+            <b>{c.title}</b>
+            <span className="small">{t.from} {nameOf(c.collector)} {t.to} {nameOf(c.artist)} · {usd(c.total)}</span>
+            <span className={`stamp s${c.status}`}>{t.stamp(artistName)[c.status]}</span>
+          </a></li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function Letter({ typeId, t, P, signer, demo, run, setToast, busy, setupDemo, connect, artistName, setEnterOpen, me }: any) {
+  const a: Artist = P.artist;
+  // price, delivery and royalties come from the published profile (server), never from local edits
+  const ty: CommissionType | undefined = (P.published?.types || a.types).find((x: CommissionType) => x.id === typeId);
+  const [text, setText] = useState("");
+  const [shipping, setShipping] = useState<Shipping>("none");
+  if (!ty) return <section className="sheet"><p>{t.noType}</p><a href="#/">{t.backProfile}</a></section>;
+  const q = ty.priceUsdc / 4;
+  const artistAddr = P.isKatho && demo ? demo.artist : a.address;
+  const sign = () => {
+    if (!text.trim()) return setToast({ msg: t.writeSomething(artistName), err: true });
+    if (signer.address === artistAddr) return setToast({ msg: t.youAreArtist, err: true });
+    run(t.signing, async () => {
+      const r = await escrow.create(signer, {
+        artist: artistAddr, title: `${ty.name} · ${ty.medium}`, brief: text.trim(), total: S.toUnits(ty.priceUsdc),
+        deadlineSecs: DEMO ? 120 : Math.round(ty.deliveryDays * 86400), royaltyBps: Math.round(ty.royaltyPct * 100),
+      });
+      addLog(r.value, t.logCreated, r.hash);
+      const lang = t === DICTS.en ? "en" : "es";
+      const termsText = termsForLetter(renderTerms(a.terms, lang), shipping, t.shipCoordNote);
+      const hash = await hashTerms(termsText);
+      await API.saveCommissionTerms(Number(r.value), { hash, text: termsText, slug: a.slug, shipping }, signer);
+      API.notifyCommission(Number(r.value)); // email / push to the artist (fire and forget)
+      setToast({ msg: t.letterSent(artistName), hash: r.hash });
+      go(`#/encargo/${r.value}`);
+    });
+  };
+  const dear = P.isKatho || t === DICTS.en ? t.dear(artistName) : `Hola, ${artistName}:`;
+  return (
+    <>
+      <a className="back" href="#/">{t.backTo(artistName)}</a>
+      <section className="sheet letter">
+        <p className="date">{t === DICTS.en ? "" : "Buenos Aires, "}{fecha(new Date())}</p>
+        <p className="salute">{dear}</p>
+        <p>{t.wantA} <b>{ty.name.toLowerCase()}</b> ({ty.medium}).</p>
+        <label className="typed">
+          <span className="sr">{t.imagine}</span>
+          <textarea value={text} onChange={(e) => setText(e.target.value)} rows={6} maxLength={400} placeholder={t.placeholder} />
+        </label>
+        <p className="sign-off">{t.love}<br /><span className="sign-name">{signer ? (selfName(me || {}, signer) || t.yourSign) : t.yourSign}</span></p>
+        {isPhysical(ty) && <ShipChoice t={t} value={shipping} onChange={setShipping} />}
+        <div className="ticket">
+          <p className="label">{t.whatYouSign}</p>
+          <dl>
+            <div><dt>{t.workValue}</dt><dd>{money(ty.priceUsdc)}</dd></div>
+            {(["budget", "sketches", "jpg", "finals"] as const).map((k) => <div key={k}><dt>{t.msWhen[k]}</dt><dd>25% · {money(q)}</dd></div>)}
+            <div><dt>{t.deliveryIn}</dt><dd>{t.days(ty.deliveryDays)}</dd></div>
+            {isPhysical(ty) && (shipping === "coordinate"
+              ? <div className="full"><dt>{t.shipH}</dt><dd>{t.shipCoordNote}</dd></div>
+              : <div><dt>{t.shipH}</dt><dd>{t.shipNo}</dd></div>)}
+            <div><dt><Tip t={t} id="roy-tip" label={t.royaltiesFor(artistName)} text={t.royaltyTip} link={["/terminos#regalias", t.royaltyMore]} /></dt><dd>{t.inResales(ty.royaltyPct)}</dd></div>
+          </dl>
+          <p className="small">{t.refundNote}</p>
+        </div>
+        <ArtistTermsBox t={t} name={artistName} text={termsForLetter(renderTerms(a.terms, t === DICTS.en ? "en" : "es"), shipping, t.shipCoordNote)} />
+        {signer ? (
+          <><p className="small terms-ok">{t.bySigning} <a href="/terminos" target="_blank" rel="noreferrer">{t.termsLink}</a>.</p>
+          <button className="btn ink wide" disabled={!!busy} onClick={sign}>{t.signAndKeep(fmt(ty.priceUsdc))}</button></>
+        ) : (
+          <div className="enter">
+            <p className="small">{t.toSign}</p>
+            <button className="btn ink" disabled={!!busy} onClick={() => setEnterOpen(true)}>{t.login}</button>
+          </div>
+        )}
+      </section>
+    </>
+  );
+}
+
+function useNow() { const [n, setN] = useState(Date.now()); useEffect(() => { const x = setInterval(() => setN(Date.now()), 1000); return () => clearInterval(x); }, []); return n; }
+function fmtLeft(t: T, ms: number) { const s = Math.max(0, Math.floor(ms / 1000)); const m = Math.floor(s / 60); if (s >= 86400) { const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600); return `${t.days(d)}${h ? ` ${t === DICTS.en ? "and" : "y"} ${h} h` : ""}`; } return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m}:${String(s % 60).padStart(2, "0")}`; }
+
+const isImg = (u: string) => /^(https?:\/\/.+|\/media\/.+|\/demo\/.+)\.(webp|png|jpe?g|gif|avif)(\?.*)?$/i.test(u);
+function WorkPreview({ url, alt, label }: { url: string; alt: string; label?: string }) {
+  if (!url) return null;
+  return (
+    <figure className="preview">
+      {label && <p className="label">{label}</p>}
+      {isImg(url) && <img src={url} alt={alt} loading="lazy" />}
+      <figcaption className="small wrap">{/^https?:/.test(url) ? <a href={url} target="_blank" rel="noreferrer">{url}</a> : url}</figcaption>
+    </figure>
+  );
+}
+
+// The four 25% milestones of the v2 contract, in order, with the status at which each one is paid.
+const MILESTONES = [{ k: "budget", paidAt: 1 }, { k: "sketches", paidAt: 3 }, { k: "jpg", paidAt: 4 }, { k: "finals", paidAt: 6 }] as const;
+
+function DeliverForm({ t, busy, label, intro, onSend, run, dnda }: any) {
+  const [url, setUrl] = useState("");
+  const [hash, setHash] = useState("");
+  const [reg, setReg] = useState("");
+  // the file's fingerprint goes on-chain; images are also stored in R2 so the collector can see them
+  const onFile = async (e: any) => {
+    const f: File | undefined = e.target.files?.[0]; if (!f) return;
+    setHash("sha256:" + (await S.sha256(await f.arrayBuffer())));
+    if (f.type.startsWith("image/")) await run(t.uploading, async () => setUrl(location.origin + (await API.upload(f))));
+    else if (!url) setUrl(f.name);
+  };
+  return (
+    <form className="form" onSubmit={(e) => { e.preventDefault(); onSend(url.trim(), hash || "url:" + url.trim(), reg.trim()); }}>
+      <p>{intro}</p>
+      <label>{t.workLink}<input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://…" required /></label>
+      <label className="file">{t.fileOpt}<input type="file" accept="image/*,application/pdf,application/zip" onChange={onFile} /></label>
+      {hash && <p className="mono small wrap">{hash}</p>}
+      {dnda && <div className="dnda">
+        <p className="label">{t.dndaTitle}</p>
+        <p className="small">{t.dndaText} <a href="/manual-dnda" target="_blank" rel="noreferrer">{t.dndaManualLink}</a> · <a href="/tokenizacion" target="_blank" rel="noreferrer">{t.tokenLink}</a></p>
+        <label>{t.dndaField}<input value={reg} onChange={(e) => setReg(e.target.value)} placeholder="EX-2026-12345678-APN-DNDA#MJ" maxLength={80} /></label>
+      </div>}
+      <button className="btn ink wide" disabled={!!busy}>{label}</button>
+    </form>
+  );
+}
+
+function Ticket({ id, t, signer, run, setToast, tick, busy, demo, nameOf, resolve, artistName, P }: any) {
+  const [c, setC] = useState<S.Commission | null | undefined>(undefined);
+  const [snap, setSnap] = useState<API.TermsSnap | null>(null);
+  const now = useNow();
+  useEffect(() => { escrow.get(id).then((x) => { setC(x); resolve(x.artist); }).catch(() => setC(null)); }, [id, tick]);
+  useEffect(() => { API.getCommissionTerms(id).then((v) => setSnap(v)).catch(() => setSnap(null)); }, [id, tick]);
+  if (c === undefined) return <section className="sheet"><p className="mono">{t.loading}</p></section>;
+  if (c === null) return <section className="sheet"><p>{t.notFoundCommission(pad(id))}</p><a href="#/">{t.back}</a></section>;
+  const me = signer?.address;
+  const isArtist = me === c.artist, isCollector = me === c.collector;
+  const left = (Number(c.deadline) + 10) * 1000 - now; // ledger time trails the browser clock
+  const expired = left <= 0;
+  const inEscrow = c.total - c.released - c.refunded;
+  const quarter = c.total / 4n;
+  const logs = getLogs(id);
+  const aName = nameOf(c.artist);
+  const st = c.status;
+  const open = st <= 4; // refundable after the deadline
+  const step = (label: string, fn: () => Promise<{ hash: string }>, ok: string, ev?: API.InboxKind) => run(label, async () => {
+    const r = await fn(); addLog(id, ok, r.hash); setToast({ msg: ok, hash: r.hash });
+    if (!ev) return;
+    try {
+      const m = await API.me();
+      if (m.session?.address !== signer.address) await API.loginWallet(signer);
+      await API.notifyEvent(id, ev);
+    } catch {}
+  });
+  // whose turn is it
+  const next = st === 7 || st === 6 ? null : open && expired ? "collector" : st === 2 || st === 5 ? "collector" : "artist";
+  const nudge = demo && next && ((next === "artist" && !isArtist && demo.artist === c.artist) || (next === "collector" && !isCollector && demo.collector === c.collector));
+  const created = new Date(Number(c.created_at) * 1000);
+  return (
+    <>
+      <a className="back" href="#/">{t.backTo(artistName)}</a>
+      <section className="sheet ticket-sheet">
+        <div className="between"><p className="mono">{t.commissionNo} {pad(c.id)}</p><span className={`stamp s${st}`}>{t.stamp(aName)[st]}</span></div>
+        <p className="date">{fecha(created)}</p>
+        <h2 className="h">{c.title}</h2>
+        <blockquote>«{c.brief}»</blockquote>
+        <p className="label"><AdentuMark className="seal-mark" />{t.milestonesLabel}</p>
+        <ol className="milestones" aria-label={t.milestonesLabel}>
+          {MILESTONES.map((m, i) => {
+            const done = st !== 7 ? st >= m.paidAt : c.released >= quarter * BigInt(i + 1);
+            const back = st === 7 && !done;
+            return (
+              <li key={m.k} className={`ms ${done ? "done" : back ? "back" : ""}`}>
+                <span className="ms-n mono">{i + 1}</span>
+                <b>{t.ms[m.k]}</b>
+                <span className="small">25% · {usd(i === 3 ? c.total - quarter * 3n : quarter)}</span>
+                <span className="ms-stamp" aria-hidden={!done && !back}>{done ? t.msPaid : back ? t.msBack : ""}</span>
+              </li>
+            );
+          })}
+        </ol>
+        <dl className="typed-list">
+          <div><dt>{t.from}</dt><dd>{nameOf(c.collector)}</dd></div>
+          <div><dt>{t.to}</dt><dd>{aName}</dd></div>
+          <div><dt>{t.value}</dt><dd>{usd(c.total)}</dd></div>
+          <div><dt>{t.inEscrow}</dt><dd><b>{usd(inEscrow)}</b></dd></div>
+          <div><dt>{t.paidTo(aName)}</dt><dd>{usd(c.released)}</dd></div>
+          {c.refunded > 0n && <div><dt>{t.refunded}</dt><dd>{usd(c.refunded)}</dd></div>}
+          <div><dt>{t.deadline}</dt><dd>{st === 5 || st === 6 ? t.fulfilled : st === 7 || expired ? t.expiredLc : t.expiresIn(fmtLeft(t, left))}</dd></div>
+          <div><dt>{t.royalties}</dt><dd>{c.royalty_bps / 100}%</dd></div>
+          {c.escrow && <div><dt>{t.escrowAt}</dt><dd><a href={accLink(c.escrow)} target="_blank" rel="noreferrer">HashScan</a></dd></div>}
+          {snap?.shipping === "coordinate" && <div className="full"><dt>{t.shipH}</dt><dd>{t.shipCoordNote}</dd></div>}
+          {snap?.shipping === "none" && isPhysical({ title: c.title }) && <div><dt>{t.shipH}</dt><dd>{t.shipNo}</dd></div>}
+        </dl>
+        {snap?.hash && (
+          <details className="artist-terms">
+            <summary>{t.termsAccepted}</summary>
+            {snap.text && <div className="terms-preview-body">{snap.text.split(/\n\n+/).map((para: string, i: number) => <p key={i}>{para}</p>)}</div>}
+            <p className="terms-hash mono">{snap.hash.slice(0, 16)}…</p>
+          </details>
+        )}
+        {isCollector && st === 6 && P?.artist?.slug && <p className="small"><a href={`/@${P.artist.slug}#resenas`}>{t.writeReview}</a></p>}
+        <div className="perf" aria-hidden />
+        <div className="next">
+          {nudge && <p className="small">{t.nowTurn(next === "artist" ? aName : t.whoCommissioned)}</p>}
+          {!signer && <p className="small">{t.enterToFollow}</p>}
+          {st >= 2 && c.sketch_url && <WorkPreview url={c.sketch_url} alt={t.ms.sketches} label={t.ms.sketches} />}
+          {st >= 4 && st !== 7 && c.jpg_url && <WorkPreview url={c.jpg_url} alt="JPG" label={t.ms.jpg} />}
+          {st >= 5 && st !== 7 && c.work_url && <WorkPreview url={c.work_url} alt={t.ms.finals} label={t.ms.finals} />}
+          {isArtist && !expired && (<>
+            {st === 0 && <><p>{t.acceptText(aName, usd(quarter))}</p>
+              <button className="btn ink wide" disabled={!!busy} onClick={() => step(t.accepting, () => escrow.accept(signer, id), t.accepted, "accepted")}>{t.acceptBtn}</button></>}
+            {(st === 1 || st === 2) && <DeliverForm t={t} run={run} busy={busy} intro={st === 2 ? t.sketchesWait : t.sketchesText} label={st === 2 ? t.resendSketches : t.sendSketches}
+              onSend={(u: string, h: string) => step(t.sending, () => escrow.submitSketches(signer, id, u, h), t.sketchesSent, "sketches")} />}
+            {st === 3 && <DeliverForm t={t} run={run} busy={busy} intro={t.jpgText(usd(quarter))} label={t.sendJpg}
+              onSend={(u: string, h: string) => step(t.sending, () => escrow.deliverJpg(signer, id, u, h), t.jpgSent, "jpg")} />}
+            {(st === 4 || st === 5) && <DeliverForm t={t} run={run} busy={busy} dnda intro={st === 5 ? t.finalsWait : t.finalsText} label={st === 5 ? t.resendFinals : t.sendFinals}
+              onSend={(u: string, h: string, reg: string) => step(t.sending, async () => {
+                const r = await escrow.deliverFinals(signer, id, u, h);
+                if (reg) { const m = await API.me(); if (m.session?.address !== signer.address) await API.loginWallet(signer); await API.postJournal(id, { kind: "registry", text: reg }); }
+                return r;
+              }, t.finalsSent, "finals")} />}
+          </>)}
+          {isCollector && st === 2 && (<>
+            <p>{t.approveSketchesText(aName, usd(quarter))}</p>
+            <button className="btn ink wide" disabled={!!busy} onClick={() => step(t.approving, () => escrow.approveSketches(signer, id), t.sketchesApproved(aName), "sketches_ok")}>{t.approveSketchesBtn}</button>
+          </>)}
+          {isCollector && st === 5 && (<>
+            <p>{t.approveText(aName, usd(inEscrow))}</p>
+            <button className="btn ink wide" disabled={!!busy} onClick={() => step(t.approving, () => escrow.approve(signer, id), t.approved(aName), "cert")}>{t.approveBtn}</button>
+          </>)}
+          {isCollector && open && (expired
+            ? <><p>{c.released > 0n ? t.partialRefundText(usd(inEscrow), usd(c.released), aName) : t.refundText(usd(inEscrow))}</p>
+              <button className="btn rose wide" disabled={!!busy} onClick={() => step(t.refunding, () => escrow.refund(signer, id), t.refundedOk)}>{t.refundBtn}</button></>
+            : st !== 2 && <p className="small">{t.hasTime(aName, fmtLeft(t, left))}</p>)}
+          {isArtist && open && expired && <p className="small">{t.expiredArtist}</p>}
+          {st === 6 && <button className="btn ink wide" onClick={() => go(`#/certificado/${c.cert_id}`)}>{t.seeCert}</button>}
+          {st === 7 && <p>{t.closedRefund(usd(c.refunded))}</p>}
+        </div>
+        {st <= 5 && <Extension c={c} t={t} signer={signer} isArtist={isArtist} isCollector={isCollector} busy={busy} step={step} />}
+        {c.extensions > 0 && <p className="small mono">{t.extCount(c.extensions)}</p>}
+        <Journal id={id} t={t} isArtist={isArtist} run={run} tick={tick} signer={signer} artistAddr={c.artist} />
+        {logs.length > 0 && (
+          <div className="diary">
+            <p className="label">{t.diary}</p>
+            <ul>{logs.map((l) => <li key={l.hash}><span className="mono small">{l.at ? hora(new Date(l.at)) : ""}</span> {l.step}. <a href={txLink(l.hash)} target="_blank" rel="noreferrer">{t.seeLc}</a></li>)}</ul>
+          </div>
+        )}
+      </section>
+    </>
+  );
+}
+
+function Cert({ id, t, signer, run, setToast, tick, busy, nameOf, resolve, P }: any) {
+  const [c, setC] = useState<S.Certificate | null | undefined>(undefined);
+  const [reg, setReg] = useState("");
+  useEffect(() => { escrow.certificate(id).then((x) => { setC(x); resolve(x.artist); }).catch(() => setC(null)); }, [id, tick]);
+  const [verifyOn, setVerifyOn] = useState(CONTRACT_ID);
+  useEffect(() => { escrow.certContract(id).then(setVerifyOn).catch(() => {}); }, [id]);
+  // the DNDA number the artist left when delivering the finals (journal) pre-fills the on-chain link
+  useEffect(() => { if (c && !c.registry) API.getJournal(c.commission_id).then((es) => { const r = es.filter((e) => e.kind === "registry").pop(); if (r) setReg((v) => v || r.text); }).catch(() => {}); }, [c?.commission_id]);
+  if (c === undefined) return <section className="sheet"><p className="mono">{t.loading}</p></section>;
+  if (c === null) return <section className="sheet"><p>{t.notFoundCert(pad(id))}</p><a href="#/">{t.back}</a></section>;
+  const d = new Date(Number(c.issued_at) * 1000);
+  const isArtist = signer?.address === c.artist;
+  return (
+    <>
+      <a className="back" href={`#/encargo/${c.commission_id}`}>{t.backCommission}</a>
+      <section className="sheet cert">
+        <p className="label"><AdentuMark className="seal-mark" />{t.certNo} {pad(c.id)}</p>
+        <h2 className="title">{c.title}</h2>
+        <p className="cert-text">{t.certText(nameOf(c.artist), nameOf(c.collector), fecha(d), usd(c.amount), c.royalty_bps / 100)}</p>
+        <WorkPreview url={c.work_url} alt={t.deliveredWork} />
+        <dl className="typed-list">
+          <div><dt>{t.artistLc}</dt><dd>{nameOf(c.artist)}</dd></div>
+          <div><dt>{t.belongsTo}</dt><dd>{nameOf(c.owner)}</dd></div>
+          <div className="full"><dt>{t.fingerprint}</dt><dd className="mono small wrap">{c.work_hash}</dd></div>
+          <div className="full"><dt>{t.registry}</dt><dd>{c.registry || t.noRegistry}</dd></div>
+        </dl>
+        <span className="seal seal-text" aria-hidden>ADENTU</span>
+        <p className="small">{c.token_id && c.serial ? <><a href={`https://hashscan.io/testnet/token/${c.token_id}/${c.serial}`} target="_blank" rel="noreferrer">NFT {c.token_id} #{c.serial} ↗</a> · </> : null}{c.mint_tx ? <><a href={txLink(c.mint_tx)} target="_blank" rel="noreferrer">TokenMint ↗</a> · </> : null}<a href={accLink(verifyOn)} target="_blank" rel="noreferrer">{t.verify}</a> · <a href="/tokenizacion">{t.tokenLink}</a></p>
+      </section>
+      <section className="sheet">
+        <details>
+          <summary>{t.howRegister}</summary>
+          <ol className="howto"><li><a href="https://www.argentina.gob.ar/justicia/derechodeautor" target="_blank" rel="noreferrer">{t.reg1}</a></li><li>{t.reg2}</li><li>{t.reg3}</li></ol>
+          <p className="small">{t.regOther} <a href="/manual-dnda">{t.dndaManualLink}</a> · <a href="/tokenizacion">{t.tokenLink}</a></p>
+        </details>
+        {isArtist ? (
+          <form className="form" onSubmit={(e) => { e.preventDefault(); run(t.savingReg, async () => { const r = await escrow.setRegistry(signer, id, reg.trim()); setToast({ msg: t.regSaved, hash: r.hash }); }); }}>
+            <label>{t.fileNo}<input value={reg} onChange={(e) => setReg(e.target.value)} placeholder="EX-2026-12345678" required /></label>
+            <button className="btn wide" disabled={!!busy}>{t.joinCert}</button>
+          </form>
+        ) : <p className="small">{t.onlyArtistReg}</p>}
+      </section>
+    </>
+  );
+}
+
+// ---------- profile editing (shared by "modo artista" and "crear perfil") ----------
+const blankLink = (): LinkItem => ({ label: "", url: "", handle: "" });
+const clean = (p: Artist): Artist => ({
+  ...p,
+  name: p.name.trim(), tagline: p.tagline.trim(), place: p.place.trim(), bio: p.bio.trim(),
+  portfolio: p.portfolio && p.portfolio.url.trim() ? { label: "Portfolio", url: withHttps(p.portfolio.url.trim()), note: p.portfolio.note.trim() } : null,
+  links: p.links.filter((l) => l.url.trim()).map((l) => ({ label: l.label.trim() || hostOf(l.url), url: withHttps(l.url.trim()), handle: l.handle.trim() })),
+  works: p.works.filter((w) => w.src.trim()).map((w) => ({ ...w, src: w.src.startsWith("/") ? w.src : withHttps(w.src.trim()), title: w.title.trim() || "—" })),
+  types: p.types.map((x, i) => {
+    const ty = { ...x, id: x.id || `t${i}`, priceUsdc: +x.priceUsdc, deliveryDays: Math.max(1, Math.round(+x.deliveryDays)), royaltyPct: +x.royaltyPct };
+    if (ty.img && String(ty.img).trim()) ty.img = ty.img.startsWith("/") ? ty.img.trim() : withHttps(ty.img.trim());
+    else delete ty.img;
+    return ty;
+  }),
+  donation: { enabled: !!p.donation.enabled, suggestedUsdc: +p.donation.suggestedUsdc || 1 },
+  googleEmail: (p.googleEmail || "").trim(),
+  terms: cleanTerms(p.terms),
+});
+const withHttps = (u: string) => (/^(https?:\/\/|\/)/.test(u) ? u : `https://${u}`);
+const hostOf = (u: string) => { try { return new URL(withHttps(u)).hostname.replace(/^www\./, ""); } catch { return u; } };
+const COLORS: CommissionType["color"][] = ["cielo", "rosa", "sol"];
+
+function Uploader({ t, onUrl, multiple, label, run }: any) {
+  const ref = useRef<HTMLInputElement>(null);
+  const [note, setNote] = useState<{ text: string; bad?: boolean } | null>(null);
+  return (
+    <>
+      <label className="btn small-btn file">
+        {label}
+        <input ref={ref} type="file" accept="image/*" multiple={multiple} className="sr" onChange={async (e) => {
+          const files = [...(e.target.files || [])];
+          if (!files.length) return;
+          await run(t.uploading, async () => {
+            for (const [i, f] of files.entries()) {
+              try {
+                setNote({ text: t.uploadingN(i + 1, files.length, 0) });
+                onUrl(await API.upload(f, (x) => setNote({ text: t.uploadingN(i + 1, files.length, Math.round(x * 100)) })));
+              } catch (er: any) { setNote({ text: `${f.name}: ${er?.message || ""}`, bad: true }); return; }
+            }
+            setNote(null);
+          });
+          if (ref.current) ref.current.value = "";
+        }} />
+      </label>
+      {note && <span className={`small upload-note ${note.bad ? "bad" : ""}`} role="status">{note.text}</span>}
+    </>
+  );
+}
+
+function IdentityFields({ t, d, set, run, create, slugState, minimal }: any) {
+  return (<>
+    <label>{t.name}<input data-path="name" value={d.name} onChange={(e) => set({ name: e.target.value, ...(create && !slugState.touched ? { slug: toSlug(e.target.value) } : {}) })} maxLength={LIMITS.name} placeholder="Ana Pintora" /></label>
+    {create && (
+      <label>{t.handle}
+        <span className="handle"><span className="mono">adentu.lulox.com.ar/@</span><input value={d.slug} onChange={(e) => { slugState.touch(); set({ slug: toSlug(e.target.value) }); }} maxLength={24} /></span>
+        {d.slug && <span className={`hint ${slugState.free ? "ok" : "bad"}`}>{slugState.free === null ? "…" : slugState.free ? t.handleFree : t.handleTaken}</span>}
+      </label>
+    )}
+    {!minimal && <label>{t.tagline}<input data-path="tagline" value={d.tagline} onChange={(e) => set({ tagline: e.target.value })} maxLength={LIMITS.tagline} /></label>}
+    {!minimal && <label>{t.place}<input data-path="place" value={d.place} onChange={(e) => set({ place: e.target.value })} maxLength={LIMITS.place} /></label>}
+    <div className="photo-row">
+      {d.avatar ? <img className="avatar mini" src={d.avatar} alt="" /> : <span className="avatar mini initial" aria-hidden>{(d.name || "·").charAt(0)}</span>}
+      <div className="grow">
+        <span className="flabel">{minimal ? t.photoOptional : t.photo}</span>
+        <div className="row"><Uploader t={t} run={run} label={t.uploadPhoto} onUrl={(u: string) => set({ avatar: u })} /></div>
+        <input data-path="avatar" aria-label={t.orPaste} placeholder={t.orPaste} value={d.avatar} onChange={(e) => set({ avatar: e.target.value })} />
+      </div>
+    </div>
+    {!minimal && <label>{t.yourBio}<textarea data-path="bio" rows={4} value={d.bio} onChange={(e) => set({ bio: e.target.value })} maxLength={LIMITS.bio} /></label>}
+  </>);
+}
+const toSlug = (s: string) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9_]+/g, "").slice(0, 24);
+
+function LinksWorksFields({ t, d, set, run, works = true }: any) {
+  const setLink = (i: number, k: keyof LinkItem, v: string) => set({ links: d.links.map((l: LinkItem, j: number) => (j === i ? { ...l, [k]: v } : l)) });
+  return (<>
+    <label>{t.portfolioUrl}<input data-path="portfolio.url" value={d.portfolio?.url || ""} onChange={(e) => set({ portfolio: { label: "Portfolio", url: e.target.value, note: d.portfolio?.note || "" } })} placeholder="tunombre.com" /></label>
+    <fieldset className="plain"><legend>{t.links}</legend>
+      {d.links.map((l: LinkItem, i: number) => (
+        <div className="link-row" key={i}>
+          <input data-path={`links.${i}.label`} maxLength={LIMITS.linkLabel} aria-label={t.linkLabel} placeholder={t.linkLabel} value={l.label} onChange={(e) => setLink(i, "label", e.target.value)} />
+          <input data-path={`links.${i}.url`} aria-label={t.linkUrl} placeholder="instagram.com/…" value={l.url} onChange={(e) => setLink(i, "url", e.target.value)} />
+          <input data-path={`links.${i}.handle`} maxLength={LIMITS.linkHandle} aria-label={t.linkHandle} placeholder="@usuario" value={l.handle} onChange={(e) => setLink(i, "handle", e.target.value)} />
+          <button type="button" className="link" onClick={() => set({ links: d.links.filter((_: any, j: number) => j !== i) })}>{t.remove}</button>
+        </div>
+      ))}
+      {d.links.length < 12 && <button type="button" className="link" onClick={() => set({ links: [...d.links, blankLink()] })}>{t.addLink}</button>}
+    </fieldset>
+    {works && <fieldset className="plain"><legend>{t.works}</legend>
+      <div className="thumbs">
+        {d.works.map((w: any, i: number) => (
+          <div className="thumb" key={i}>
+            {w.src ? <img src={w.src} alt="" /> : <span className="ph" />}
+            <input data-path={`works.${i}.title`} maxLength={LIMITS.workTitle} aria-label={t.workTitle} placeholder={t.workTitle} value={w.title} onChange={(e) => set({ works: d.works.map((x: any, j: number) => (j === i ? { ...x, title: e.target.value } : x)) })} />
+            {!w.src.startsWith("/") && <input data-path={`works.${i}.src`} aria-label={t.linkUrl} placeholder="https://…" value={w.src} onChange={(e) => set({ works: d.works.map((x: any, j: number) => (j === i ? { ...x, src: e.target.value } : x)) })} />}
+            <button type="button" className="link" onClick={() => set({ works: d.works.filter((_: any, j: number) => j !== i) })}>{t.remove}</button>
+          </div>
+        ))}
+      </div>
+      {d.works.length < 16 && <div className="row">
+        <Uploader t={t} run={run} multiple label={t.uploadWorks} onUrl={(u: string) => set((p: Artist) => ({ works: [...p.works, { src: u, title: "" }] }))} />
+        <button type="button" className="link" onClick={() => set({ works: [...d.works, { src: "", title: "" }] })}>{t.addWorkUrl}</button>
+      </div>}
+    </fieldset>}
+  </>);
+}
+
+function TypesFields({ t, d, set, run }: any) {
+  const setType = (i: number, k: keyof CommissionType, v: any) => set({ types: d.types.map((x: CommissionType, j: number) => (j === i ? { ...x, [k]: v } : x)) });
+  return (<>
+    {d.types.map((x: CommissionType, i: number) => (
+      <fieldset key={i} className={`type-edit ${x.color}`}>
+        <legend>{x.name || "…"}</legend>
+        <div className="type-photo-edit">
+          {x.img ? <img src={x.img} alt="" /> : null}
+          <div className="row">
+            <Uploader t={t} run={run} label={t.changePhoto} onUrl={(u: string) => setType(i, "img", u)} />
+            {x.img ? <button type="button" className="link" onClick={() => setType(i, "img", undefined)}>{t.removePhoto}</button> : null}
+          </div>
+        </div>
+        <label>{t.name}<input data-path={`types.${i}.name`} value={x.name} onChange={(e) => setType(i, "name", e.target.value)} maxLength={LIMITS.typeName} /></label>
+        <label>{t.technique}<input data-path={`types.${i}.medium`} value={x.medium} onChange={(e) => setType(i, "medium", e.target.value)} maxLength={LIMITS.typeMedium} /></label>
+        <label>{t.oneLine}<input data-path={`types.${i}.blurb`} value={x.blurb} onChange={(e) => setType(i, "blurb", e.target.value)} maxLength={LIMITS.typeBlurb} /></label>
+        <div className="grid3">
+          <label>{t.valueUsdc}<input data-path={`types.${i}.priceUsdc`} type="number" inputMode="decimal" min="0.1" max={LIMITS.priceMax ?? undefined} step="any" value={x.priceUsdc} onChange={(e) => setType(i, "priceUsdc", e.target.value)} /></label>
+          <label>{t.deliveryDays}<input data-path={`types.${i}.deliveryDays`} type="number" inputMode="numeric" min="1" max={LIMITS.daysMax} step="1" value={x.deliveryDays} onChange={(e) => setType(i, "deliveryDays", e.target.value)} /></label>
+          <label>{t.royaltiesPct}<input data-path={`types.${i}.royaltyPct`} type="number" inputMode="decimal" min="0" max={LIMITS.royaltyMax} step="any" value={x.royaltyPct} onChange={(e) => setType(i, "royaltyPct", e.target.value)} /></label>
+        </div>
+        {d.types.length > 1 && <button type="button" className="link" onClick={() => set({ types: d.types.filter((_: any, j: number) => j !== i) })}>{t.remove}</button>}
+      </fieldset>
+    ))}
+    <p className="small in4-note">{t.in4Note}</p>
+    {d.types.length < 6 && <button type="button" className="link" onClick={() => set({ types: [...d.types, { ...t.defaultTypes[0], id: `t${Date.now() % 100000}`, color: COLORS[d.types.length % 3] }] })}>{t.addType}</button>}
+    <fieldset className="type-edit sol">
+      <legend>{t.donations}</legend>
+      <label className="check"><input type="checkbox" checked={d.donation.enabled} onChange={(e) => set({ donation: { ...d.donation, enabled: e.target.checked } })} /> {t.showDonation}</label>
+      <label>{t.suggested}<input data-path="donation.suggestedUsdc" type="number" inputMode="decimal" min="0.5" max={LIMITS.donationMax ?? undefined} step="any" value={d.donation.suggestedUsdc} onChange={(e) => set({ donation: { ...d.donation, suggestedUsdc: e.target.value } })} /></label>
+    </fieldset>
+  </>);
+}
+
+function useDraft(init: Artist) {
+  const [d, setD] = useState<Artist>(init);
+  const set = (patch: Partial<Artist> | ((p: Artist) => Partial<Artist>)) => setD((p) => ({ ...p, ...(typeof patch === "function" ? patch(p) : patch) }));
+  return { d, set, setD };
+}
+
+function Editor({ t, P, signer, run, setToast, busy, me, signIn }: any) {
+  const pub: API.ProfileView = P.published;
+  const lang = t === DICTS.en ? "en" : "es";
+  const { d, set, setD } = useDraft(P.artist);
+  const slug = P.artist.slug;
+  const draftKey = `adentu.draft.${slug}`;
+  const formRef = useRef<HTMLDivElement>(null);
+  const [problem, setProblem] = useState("");
+  const [restored, setRestored] = useState(false);
+  const json = (a: Artist) => JSON.stringify(clean(a));
+  const dirty = useMemo(() => json(d) !== json(P.artist), [d, P.artist]);
+  const dirtyRef = useRef(false); dirtyRef.current = dirty;
+  // The form follows the published profile, except while there are unsaved edits (never overwrite what she typed).
+  useEffect(() => { if (!dirtyRef.current) setD(P.artist); }, [slug, pub.canEdit, JSON.stringify(P.artist.types)]);
+  // Unsaved edits survive a failed save, a reload or a closed tab: kept in this browser until saved.
+  useEffect(() => {
+    if (!pub.canEdit) return;
+    try {
+      const raw = localStorage.getItem(draftKey);
+      if (!raw) return;
+      const saved: Artist = JSON.parse(raw);
+      if (json(saved) === json(P.artist)) return localStorage.removeItem(draftKey);
+      setD({ ...P.artist, ...saved, address: P.artist.address }); setRestored(true);
+    } catch { localStorage.removeItem(draftKey); }
+  }, [slug, pub.canEdit]);
+  useEffect(() => {
+    if (!pub.canEdit) return;
+    try { dirty ? localStorage.setItem(draftKey, JSON.stringify(d)) : localStorage.removeItem(draftKey); } catch {}
+  }, [d, dirty, pub.canEdit]);
+  const discardDraft = () => { localStorage.removeItem(draftKey); setD(P.artist); setRestored(false); setProblem(""); };
+  // Say which field to fix, and take her there.
+  const fail = (pr: { path: string }, text: string) => {
+    setProblem(text);
+    const el = formRef.current?.querySelector<HTMLElement>(`[data-path="${pr.path}"]`);
+    formRef.current?.querySelectorAll("[aria-invalid]").forEach((x) => x.removeAttribute("aria-invalid"));
+    if (el) { el.setAttribute("aria-invalid", "true"); el.scrollIntoView({ block: "center" }); el.focus({ preventScroll: true }); }
+  };
+  const clearProblem = () => { if (problem) { setProblem(""); formRef.current?.querySelectorAll("[aria-invalid]").forEach((x) => x.removeAttribute("aria-invalid")); } };
+  const save = async () => {
+    setProblem("");
+    const c = clean(d);
+    const pr = checkProfile({ ...c, slug });
+    if (pr) return fail(pr, describeProblem(pr, c, lang));
+    await run(t.saving, async () => {
+      try { await API.saveProfile(c, signer); }
+      catch (e: any) {
+        if (e?.problem) return fail(e.problem, describeProblem(e.problem, c, lang));
+        return setProblem(e?.message || String(e));
+      }
+      localStorage.removeItem(draftKey); setRestored(false);
+      P.saveLocal(null); setToast({ msg: t.saved });
+    });
+  };
+  const canSign = signer && signer.address === pub.address && !pub.canEdit;
+  return (
+    <>
+      <a className="back" href="#/">{t.backTo(P.artist.name)}</a>
+      <section className="sheet">
+        <p className="label">{t.artistMode}</p>
+        <h2 className="h">{t.studioTitle}</h2>
+        <p>{t.studioText}</p>
+        {P.local && <p className="note">{t.localChanges} <button className="link" onClick={() => P.saveLocal(null)}>{t.discard}</button></p>}
+        {restored && <p className="note">{t.draftRestored} <button className="link" onClick={discardDraft}>{t.discardDraft}</button></p>}
+        <div className="form" ref={formRef} onInput={clearProblem}>
+          {pub.canEdit && (<>
+            <IdentityFields t={t} d={d} set={set} run={run} />
+            <LinksWorksFields t={t} d={d} set={set} run={run} works={d.kind !== "collector"} />
+            <div className="artist-mode">
+              <label className="check"><input type="checkbox" checked={d.kind !== "collector"} onChange={(e) => {
+                if (e.target.checked) set({ kind: "artist", types: d.types.length ? d.types : t.defaultTypes.map((x: CommissionType) => ({ ...x })), donation: d.donation?.enabled ? d.donation : { enabled: true, suggestedUsdc: 2 } });
+                else set({ kind: "collector" });
+              }} /> {t.enableArtistMode}</label>
+              <p className="small hint">{t.enableArtistHint}</p>
+            </div>
+            {d.kind !== "collector" && <TypesFields t={t} d={d} set={set} run={run} />}
+            {d.kind !== "collector" && <TermsFields t={t} lang={t === DICTS.en ? "en" : "es"} d={d} set={set} />}
+            {d.kind !== "collector" && <CopyFields t={t} d={d} set={set} />}
+            <label>{t.googleEdit}<input data-path="googleEmail" type="email" value={d.googleEmail || ""} onChange={(e) => set({ googleEmail: e.target.value })} placeholder="tu@gmail.com" /></label>
+          </>)}
+          {!pub.canEdit && <label>{t.yourBio}<textarea data-path="bio" rows={4} value={d.bio} onChange={(e) => set({ bio: e.target.value })} maxLength={LIMITS.bio} /></label>}
+          {P.isKatho && !pub.canEdit && <button className="btn wide" onClick={() => { const c = clean(d); P.saveLocal({ types: c.types, bio: c.bio, donation: c.donation, terms: c.terms }); setToast({ msg: t.savedLocal }); }}>{t.saveLocal}</button>}
+          {pub.canEdit && problem && <p className="note err" role="alert"><span><b>{t.saveFailed}</b> {problem} {t.changesKept}</span></p>}
+          {pub.canEdit ? <><button className="btn ink wide" disabled={!!busy} onClick={save}>{t.saveProfile}</button>
+            <p className="small save-state" role="status">{busy ? busy : dirty ? t.unsaved : t.allSaved}</p></>
+            : canSign ? <button className="btn ink wide" disabled={!!busy} onClick={signIn}>{t.signToEdit}</button>
+            : <p className="small">{t.notOwnerDemo()}</p>}
+          {!pub.canEdit && pub.hasGoogle && <GoogleButton t={t} run={run} />}
+        </div>
+      </section>
+    </>
+  );
+}
+
+function Create({ t, signer, wallet, demo, setupDemo, connect, run, setToast, busy, me, signIn, pickRole, role, setEnterOpen }: any) {
+  const blank: Artist = { slug: "", name: "", tagline: "", place: "", bio: "", address: "", avatar: "", portfolio: null, links: [], awards: [], works: [], types: [], donation: { enabled: false, suggestedUsdc: 1 }, kind: "collector" };
+  const { d, set } = useDraft(blank);
+  const [stepN, setStep] = useState(0);
+  const [touched, setTouched] = useState(false);
+  const [free, setFree] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!SLUG_RE.test(d.slug)) { setFree(false); return; }
+    setFree(null);
+    const x = setTimeout(() => API.checkSlug(d.slug).then((r) => setFree(r.available)).catch(() => setFree(false)), 350);
+    return () => clearTimeout(x);
+  }, [d.slug]);
+  const signedIn = !!me.session?.address && me.session.address === signer?.address;
+  useEffect(() => { if (stepN === 0 && signedIn && !me.profile) setStep(1); }, [signedIn, me.profile]);
+  useEffect(() => {
+    if (!d.name && me.session?.name) {
+      const name = me.session.name as string;
+      set({ name, ...(!touched ? { slug: toSlug(name) } : {}), googleEmail: me.session.email || d.googleEmail });
+    }
+  }, [me.session?.name]);
+  const publish = () => run(t.publishing, async () => {
+    const c = clean({ ...d, kind: "collector", types: [], donation: { enabled: false, suggestedUsdc: 1 }, address: signer.address, googleEmail: d.googleEmail || me.session?.email || "" });
+    const pr = checkProfile(c);
+    if (pr) { setToast({ msg: describeProblem(pr, c, t === DICTS.en ? "en" : "es"), err: true }); return; }
+    let r: { slug: string };
+    try { r = await API.createProfile(c, signer); }
+    catch (e: any) { if (e?.problem) { setToast({ msg: describeProblem(e.problem, c, t === DICTS.en ? "en" : "es"), err: true }); return; } throw e; }
+    setToast({ msg: t.published });
+    location.href = `/@${r.slug}`;
+  });
+  const can1 = d.name.trim() && free;
+  return (
+    <>
+      <section className="hero create-hero">
+        <div className="sun" aria-hidden /><div className="band" aria-hidden /><div className="star" aria-hidden>★</div>
+        <p className="label">{t.createKicker}</p>
+        <h1 className="h1-sm">{t.createTitle}</h1>
+        <p className="claim">{t.createText}</p>
+      </section>
+      <section className="sheet create">
+        {stepN === 0 && (<>
+          <p className="label">{t.step0}</p>
+          <p>{t.step0Text}</p>
+          {!signer ? (
+            <div className="enter">
+              <button className="btn ink" disabled={!!busy} onClick={() => setEnterOpen(true)}>{t.login}</button>
+            </div>
+          ) : me.profile && signedIn ? (
+            <p>{t.alreadyProfile} <a href={`/@${me.profile.slug}`}>{t.viewProfile}</a></p>
+          ) : (<>
+            <p className="small">{selfName(me || {}, signer)}</p>
+            <button className="btn ink wide" disabled={!!busy} onClick={signIn}>{t.signIn}</button>
+          </>)}
+        </>)}
+        {stepN === 1 && (<div className="form create-form">
+          <p className="small">{t.signedAs(selfName(me || {}, signer))}</p>
+          <IdentityFields t={t} d={d} set={set} run={run} create minimal slugState={{ touched, touch: () => setTouched(true), free }} />
+          <button className="btn ink wide" disabled={!can1 || !!busy} onClick={() => (can1 ? publish() : setToast({ msg: t.needName, err: true }))}>{t.publish}</button>
+        </div>)}
+      </section>
+    </>
+  );
+}
+
+// Google sign-in (Google Identity Services ID token). Only shown when the Worker has GOOGLE_CLIENT_ID.
+function GoogleButton({ t, run, onCredential, quiet }: any) {
+  const [cid, setCid] = useState<string | null | undefined>(undefined);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => { API.config().then((c) => setCid(c.google)).catch(() => setCid(null)); }, []);
+  useEffect(() => {
+    if (!cid || !ref.current) return;
+    const init = () => {
+      const g = (window as any).google?.accounts?.id; if (!g) return;
+      g.initialize({ client_id: cid, callback: (r: any) => (onCredential ? onCredential(r.credential) : run(t.signingIn, async () => { await API.loginGoogle(r.credential); })) });
+      g.renderButton(ref.current, { theme: document.documentElement.classList.contains("dark") ? "filled_black" : "outline", size: "large", text: "continue_with", width: 320, locale: document.documentElement.lang === "en" ? "en" : "es" });
+    };
+    if ((window as any).google?.accounts?.id) return init();
+    const sc = document.createElement("script"); sc.src = "https://accounts.google.com/gsi/client"; sc.async = true; sc.onload = init; document.head.appendChild(sc);
+  }, [cid]);
+  if (cid === undefined) return null;
+  return cid ? <div className="gbtn" ref={ref} aria-label={t.googleSignIn} /> : quiet ? null : <p className="small">{t.googleOff}</p>;
+}
+
+// Official extension: the artist asks (new date + reason, on-chain), the collector accepts or rejects.
+function Extension({ c, t, isArtist, isCollector, busy, step, signer }: any) {
+  const [days, setDays] = useState("3");
+  const [reason, setReason] = useState("");
+  const pending = c.ext_deadline > 0n;
+  const newDate = (d: bigint) => hora(new Date(Number(d) * 1000));
+  if (!pending && !isArtist) return null;
+  return (
+    <div className="ext">
+      <p className="label">{t.extTitle}</p>
+      {pending ? (<>
+        <p>{t.extPending(newDate(c.ext_deadline))}</p>
+        {c.ext_reason && <blockquote>«{c.ext_reason}»</blockquote>}
+        {isCollector && <div className="row">
+          <button className="btn ink" disabled={!!busy} onClick={() => step(t.extAccepting, () => escrow.acceptExtension(signer, c.id), t.extAccepted(newDate(c.ext_deadline)), "extension_ok")}>{t.extAccept}</button>
+          <button className="btn rose" disabled={!!busy} onClick={() => step(t.extRejecting, () => escrow.rejectExtension(signer, c.id), t.extRejected, "extension_no")}>{t.extReject}</button>
+        </div>}
+        {!isCollector && <p className="small">{t.extWaiting}</p>}
+      </>) : isArtist && (
+        <details>
+          <summary>{t.extAsk}</summary>
+          <form className="form" onSubmit={(e) => { e.preventDefault(); const nd = Number(c.deadline) + Math.round(Number(days) * 86400); step(t.extSending, () => escrow.requestExtension(signer, c.id, nd, reason.trim()), t.extSent, "extension"); }}>
+            <label>{t.extDays}<input type="number" min="1" max="120" step="1" value={days} onChange={(e) => setDays(e.target.value)} required /></label>
+            <label>{t.extReason}<input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={200} required placeholder={t.extReasonPh} /></label>
+            <button className="btn wide" disabled={!!busy}>{t.extSend}</button>
+          </form>
+        </details>
+      )}
+    </div>
+  );
+}
+
+// The studio journal: sketches (R2), notes and free progress marks by the artist. Dated, visible to the collector; they release no money.
+function Journal({ id, t, isArtist, run, tick, signer, artistAddr }: any) {
+  const [items, setItems] = useState<API.JournalEntry[] | null>(null);
+  const [kind, setKind] = useState<"note" | "sketch" | "progress">("note");
+  const [text, setText] = useState("");
+  const [img, setImg] = useState<{ url: string; hash: string } | null>(null);
+  const [me, setMe] = useState<string | null>(null);
+  useEffect(() => { API.getJournal(id).then(setItems).catch(() => setItems([])); API.me().then((m) => setMe(m.session?.address || null)).catch(() => {}); }, [id, tick]);
+  const signedAsArtist = me === artistAddr;
+  const post = () => run(t.jSaving, async () => { setItems(await API.postJournal(id, { kind, text: text.trim(), ...(img ? { img: img.url, hash: img.hash } : {}) })); setText(""); setImg(null); });
+  if (!items) return null;
+  if (!items.length && !isArtist) return null;
+  return (
+    <div className="journal">
+      <p className="label">{t.jTitle}</p>
+      {items.length === 0 && <p className="small">{t.jEmpty}</p>}
+      <ul className="jlist">
+        {items.map((e, i) => (
+          <li key={i} className={`j ${e.kind}`}>
+            <span className="mono small">{hora(new Date(e.at))} · <b>{t.jKinds[e.kind]}</b></span>
+            {e.text && <p>{e.text}</p>}
+            {e.img && <a href={e.img} target="_blank" rel="noreferrer"><img src={e.img} alt={e.text || t.jKinds.sketch} loading="lazy" /></a>}
+            {e.hash && <span className="mono small wrap">{e.hash}</span>}
+          </li>
+        ))}
+      </ul>
+      {isArtist && (signedAsArtist ? (
+        <form className="form jform" onSubmit={(e) => { e.preventDefault(); post(); }}>
+          <div className="switch" role="radiogroup" aria-label={t.jKind}>
+            {(["note", "sketch", "progress"] as const).map((k) => <button type="button" key={k} role="radio" aria-checked={kind === k} className={kind === k ? "on" : ""} onClick={() => setKind(k)}>{t.jKinds[k]}</button>)}
+          </div>
+          <label>{t.jText}<textarea rows={3} maxLength={600} value={text} onChange={(e) => setText(e.target.value)} placeholder={t.jPh[kind]} /></label>
+          <div className="row">
+            <label className="btn small-btn file">{img ? t.jImgOk : t.jImg}<input type="file" accept="image/*" className="sr" onChange={async (e) => {
+              const f = e.target.files?.[0]; if (!f) return;
+              const h = "sha256:" + (await S.sha256(await f.arrayBuffer()));
+              await run(t.uploading, async () => setImg({ url: await API.upload(f), hash: h }));
+            }} /></label>
+            {img && <img className="jthumb" src={img.url} alt="" />}
+          </div>
+          <button className="btn ink wide" disabled={!text.trim() && !img}>{t.jPost}</button>
+        </form>
+      ) : signer?.address === artistAddr ? (
+        <button className="btn wide" onClick={() => run(t.signingIn, async () => { await API.loginWallet(signer); setMe(signer.address); })}>{t.jSignIn}</button>
+      ) : null)}
+    </div>
+  );
+}
+
+
+function About({ t }: any) {
+  useEffect(() => { document.title = `${t.aboutTitle} · Adentu`; }, [t]);
+  return (
+    <>
+      <a className="back" href="/">{t.back}</a>
+      <article className="sheet longpage about-page">
+        <h1 className="h"><AdentuMark className="seal-mark" />{t.aboutTitle}</h1>
+        {t.aboutBody.map((p: string) => <p key={p}>{p}</p>)}
+        <p>{t.aboutCode}{" "}<a href="https://github.com/luloxi/adentu-hedera" target="_blank" rel="noreferrer">{t.aboutCodeLink} ↗</a></p>
+        <h2 className="h">{t.aboutUsTitle}</h2>
+        <p>{t.aboutUs}</p>
+        <div className="about-people">
+          <section className="about-person">
+            <h3>Lulox</h3>
+            <p className="about-links">
+              <a href="https://lulox.com.ar/" target="_blank" rel="noreferrer">{t.aboutSite} ↗</a>
+              <a href="https://github.com/luloxi" target="_blank" rel="noreferrer">GitHub ↗</a>
+              <a href="https://x.com/LuloxDev" target="_blank" rel="noreferrer">X ↗</a>
+              <a href="https://instagram.com/lulo.bianco" target="_blank" rel="noreferrer">Instagram ↗</a>
+            </p>
+          </section>
+        </div>
+      </article>
+    </>
+  );
+}
+
+function Terms({ t }: any) {
+  useEffect(() => { document.title = `${t.termsTitle} · Adentu`; }, [t]);
+  useEffect(() => { if (location.hash === "#regalias") document.getElementById("regalias")?.scrollIntoView(); }, []);
+  return (
+    <>
+      <a className="back" href="/">{t.back}</a>
+      <section className="sheet terms">
+        <h1 className="h"><AdentuMark className="seal-mark" />{t.termsTitle}</h1>
+        {t.termsBody.map(([h, p]: [string, string]) => (<div key={h} className="term" id={/^(Regal|Royal)/.test(h) ? "regalias" : undefined}><h2>{h}</h2><p>{p}</p></div>))}
+        <p className="small">{t.termsUpdated}</p>
+      </section>
+    </>
+  );
+}
+
+// ---------- collector network ----------
+let followCache: API.Follows | null = null;
+const followSubs = new Set<(f: API.Follows) => void>();
+const setFollows = (f: API.Follows) => { followCache = f; followSubs.forEach((x) => x(f)); };
+function useFollows(tick: number) {
+  const [f, setF] = useState<API.Follows | null>(followCache);
+  useEffect(() => { followSubs.add(setF); return () => { followSubs.delete(setF); }; }, []);
+  useEffect(() => { API.getFollows().then(setFollows).catch(() => {}); }, [tick]);
+  return f;
+}
+function FollowButton({ t, slug, signer, run, setEnterOpen, setToast, tick, me }: any) {
+  const f = useFollows(tick);
+  const on = !!f?.slugs.includes(slug);
+  const toggle = () => {
+    if (!signer && !me.session) { setEnterOpen(true); return setToast({ msg: t.enterToFollowArtist }); }
+    run(on ? t.unfollowing : t.following, async () => {
+      if (signer && me.session?.address !== signer.address) await API.loginWallet(signer);
+      setFollows(await (on ? API.unfollow(slug) : API.follow(slug)));
+    });
+  };
+  return <button className={`chip follow ${on ? "on" : ""}`} aria-pressed={on} onClick={toggle}>{on ? t.followingLabel : t.followBtn}</button>;
+}
+
+function Mine(ctx: any) {
+  const { t, mine, tick, nameOf, artistName, me, signer, signIn, busy, setEnterOpen } = ctx;
+  const f = useFollows(tick);
+  const [dir, setDir] = useState<API.Card[] | null>(null);
+  const [items, setItems] = useState<(S.Commission & { slug?: string })[] | null>(null);
+  useEffect(() => { API.directory().then(setDir).catch(() => setDir([])); document.title = `${t.myCommissions} · Adentu`; }, []);
+  const [tab, setTab] = useState<"sent" | "received">("sent");
+  const tabInit = useRef(false);
+  useEffect(() => {
+    let off = false;
+    (async () => {
+      const ids = await escrow.recentIds(40);
+      const res = (await Promise.all(ids.map((i) => escrow.get(i).catch(() => null)))).filter(Boolean) as S.Commission[];
+      const minec = res.filter((c) => mine.includes(c.collector) || mine.includes(c.artist));
+      const withSlug = await Promise.all(minec.map(async (c) => ({ ...c, slug: (await API.byAddress(c.artist))?.slug || (c.artist === KATHO.address ? KATHO_SLUG : undefined) })));
+      if (!off) setItems(withSlug);
+    })().catch(() => setItems([]));
+    return () => { off = true; };
+  }, [tick, mine.join()]);
+  const sent = (items || []).filter((c) => mine.includes(c.collector));
+  const received = (items || []).filter((c) => mine.includes(c.artist));
+  useEffect(() => {
+    if (!items || tabInit.current) return;
+    tabInit.current = true;
+    if (sent.length === 0 && received.length > 0) setTab("received");
+  }, [items, sent.length, received.length]);
+  const shown = tab === "sent" ? sent : received;
+  const ticketHref = (c: S.Commission & { slug?: string }) => `${c.slug ? `/@${c.slug}` : `/@${KATHO_SLUG}`}#/encargo/${c.id}`;
+  const feed = (f?.profiles || []).flatMap((p) => p.works.slice(0, 2).map((w) => ({ p, w })));
+  return (
+    <>
+      <section className="hero create-hero">
+        <div className="sun" aria-hidden /><div className="band" aria-hidden /><div className="star" aria-hidden>★</div>
+        <p className="label">{t.networkKicker}</p>
+        <h1 className="h1-sm">{t.myCommissions}</h1>
+        <p className="claim">{t.networkText}</p>
+      </section>
+      <section className="block">
+        <div className="switch mine-tabs" role="tablist" aria-label={t.myCommissions}>
+          <button type="button" role="tab" aria-selected={tab === "sent"} className={tab === "sent" ? "on" : ""} onClick={() => setTab("sent")}>{t.mineTabSent}{items ? ` · ${sent.length}` : ""}</button>
+          <button type="button" role="tab" aria-selected={tab === "received"} className={tab === "received" ? "on" : ""} onClick={() => setTab("received")}>{t.mineTabReceived}{items ? ` · ${received.length}` : ""}</button>
+        </div>
+        {!signer ? <div className="enter"><p>{t.enterToSeeMine}</p><button className="btn ink" onClick={() => setEnterOpen(true)}>{t.login}</button></div>
+          : items === null ? <p className="mono">{t.loading}</p>
+          : shown.length === 0 ? <p className="empty-mine">{tab === "sent" ? t.noCommissionsYet : t.noReceivedYet}</p>
+          : <ul className="envelopes">{shown.map((c) => (
+            <li key={c.id}><a href={ticketHref(c)}>
+              <span className="mono small">N.º {pad(c.id)}</span>
+              <b>{c.title}</b>
+              <span className="small">{tab === "sent" ? <>{t.to} {nameOf(c.artist) === t.aCollector && c.slug ? `@${c.slug}` : nameOf(c.artist)}</> : <>{t.from} {nameOf(c.collector)}</>} · {usd(c.total)}</span>
+              <span className="small mono">{t.msProgress(Number(c.released * 100n / (c.total || 1n)))}</span>
+              <span className={`stamp s${c.status}`}>{t.stamp(nameOf(c.artist))[c.status]}</span>
+            </a></li>))}</ul>}
+      </section>
+      <section className="block">
+        <h2 className="h">{t.followedArtists}</h2>
+        {!f?.session ? <div className="enter"><p>{t.signToFollow}</p>{signer && <button className="btn" disabled={!!busy} onClick={signIn}>{t.signIn}</button>}</div>
+          : !f.profiles?.length ? <p>{t.noFollowsYet}</p>
+          : <><div className="artist-cards">{f.profiles.map((p) => <ArtistCard key={p.slug} p={p} {...ctx} />)}</div>
+            {feed.length > 0 && <><h3 className="h small-h">{t.feedTitle}</h3>
+              <div className="gallery">{feed.map(({ p, w }) => (
+                <a key={p.slug + w.src} className="work" href={`/@${p.slug}`}><img src={w.src} alt={w.title} loading="lazy" /><span className="cap">{w.title} · <b>{p.name}</b></span></a>))}</div></>}</>}
+      </section>
+      <section className="block">
+        <h2 className="h">{t.discover}</h2>
+        <div className="artist-cards">{(dir || []).filter((p) => !f?.slugs.includes(p.slug)).map((p) => <ArtistCard key={p.slug} p={p} {...ctx} />)}</div>
+      </section>
+    </>
+  );
+}
+function ArtistCard(props: any) {
+  const { p, t } = props;
+  const from = p.types.length ? Math.min(...p.types.map((x: any) => x.priceUsdc)) : null;
+  return (
+    <div className="acard">
+      <a href={`/@${p.slug}`} className="acard-top">
+        {p.avatar ? <img className="avatar mini" src={p.avatar} alt="" /> : <span className="avatar mini initial" aria-hidden>{p.name.charAt(0)}</span>}
+        <span><b>{p.name}</b><span className="small">{[p.tagline, p.place].filter(Boolean).join(" · ")}</span></span>
+      </a>
+      <div className="row">
+        <a className="chip" href={`/@${p.slug}#encargar`}>{from !== null ? t.commissionFrom(fmt(from)) : t.commissionCta}</a>
+        <FollowButton {...props} slug={p.slug} />
+      </div>
+    </div>
+  );
+}
+
+function LongPage({ page, t }: { page: Page; t: T }) {
+  useEffect(() => { document.title = `${page.title} · Adentu`; }, [page.title]);
+  return (
+    <>
+      <a className="back" href="/">{t.back}</a>
+      <article className="sheet longpage">
+        <p className="label">{page.kicker}</p>
+        <h1 className="h">{page.title}</h1>
+        <p className="lede-big">{page.lede}</p>
+        {page.secs.map((sec) => (
+          <section key={sec.h} className="term">
+            <h2>{sec.h}</h2>
+            {sec.p.map((x) => <p key={x}>{x}</p>)}
+            {sec.src && <p className="small src">{t.sources}: {sec.src.map((x, i) => <span key={x.url}>{i ? " · " : ""}<a href={x.url} target="_blank" rel="noreferrer">{x.label} ↗</a></span>)}</p>}
+          </section>
+        ))}
+        <p className="disclaimer">{page.note}</p>
+      </article>
+    </>
+  );
+}
+const DndaManual = ({ t }: any) => <LongPage t={t} page={DNDA[t === DICTS.en ? "en" : "es"]} />;
+function Tokenization({ t }: any) {
+  const page = TOKEN[t === DICTS.en ? "en" : "es"];
+  useEffect(() => { document.title = `${page.title} · Adentu`; }, [page.title]);
+  const legal = (paras: string[], src?: { label: string; url: string }[]) => (
+    <details className="legal-ver">
+      <summary>{t.legalVersion}</summary>
+      <div className="acc-legal">
+        {paras.map((x) => <p key={x}>{x}</p>)}
+        {src && <p className="small src">{t.sources}: {src.map((x, i) => <span key={x.url}>{i ? " · " : ""}<a href={x.url} target="_blank" rel="noreferrer">{x.label} ↗</a></span>)}</p>}
+      </div>
+    </details>
+  );
+  return (
+    <>
+      <a className="back" href="/">{t.back}</a>
+      <article className="sheet longpage token-page">
+        <p className="label">{page.kicker}</p>
+        <h1 className="h">{page.title}</h1>
+        <p className="lede-plain">{page.ledePlain || page.lede}</p>
+        {page.ledePlain && legal([page.lede])}
+        {page.secs.map((sec) => (
+          <details key={sec.h} className="acc">
+            <summary>{sec.h}</summary>
+            <div className="acc-body">
+              {(sec.plain || sec.p).map((x) => <p key={x}>{x}</p>)}
+              {sec.plain && legal(sec.p, sec.src)}
+              {!sec.plain && sec.src && <p className="small src">{t.sources}: {sec.src.map((x, i) => <span key={x.url}>{i ? " · " : ""}<a href={x.url} target="_blank" rel="noreferrer">{x.label} ↗</a></span>)}</p>}
+            </div>
+          </details>
+        ))}
+        <p className="disclaimer small">{page.note}</p>
+      </article>
+    </>
+  );
+}
+
+
+// "certificado de origen ⓘ" with a tooltip that works on hover (desktop) and on tap (mobile)
+function CertTip({ t }: any) { return <Tip t={t} id="cert-tip" label={t.certWord} text={t.certTip} link={["/tokenizacion", t.tokenLink]} />; }
+function Tip({ id, label, text, link }: { t: T; id: string; label: string; text: string; link?: [string, string] }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const d = (e: PointerEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
+    const k = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("pointerdown", d); document.addEventListener("keydown", k);
+    return () => { document.removeEventListener("pointerdown", d); document.removeEventListener("keydown", k); };
+  }, [open]);
+  return (
+    <span className={`tip${open ? " open" : ""}`} ref={ref}>
+      <button type="button" className="tip-btn" aria-expanded={open} aria-describedby={id} onClick={() => setOpen(!open)}>{label}<span aria-hidden>ⓘ</span></button>
+      <span className="tip-box" id={id} role="tooltip">{text} {link && <a href={link[0]}>{link[1]} →</a>}</span>
+    </span>
+  );
+}
+
+// ---------- login modal: Google · username + password · wallet (and the test accounts) ----------
+
+function AfterLogin({ t, onCreate, onExplore }: { t: any; onCreate: () => void; onExplore: () => void }) {
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => e.key === "Escape" && onExplore();
+    addEventListener("keydown", k);
+    return () => removeEventListener("keydown", k);
+  }, [onExplore]);
+  return (
+    <div className="modal-veil" onClick={(e) => e.target === e.currentTarget && onExplore()}>
+      <div className="modal login after-login" role="dialog" aria-modal="true" aria-labelledby="after-login-title">
+        <button className="x" onClick={onExplore} aria-label={t.close}>×</button>
+        <h2 className="h" id="after-login-title">{t.afterGoogleH}</h2>
+        <p className="lede">{t.afterGoogleLede}</p>
+        <div className="cta-row">
+          <button type="button" className="btn ink" onClick={onCreate}>{t.createProfile}</button>
+          <button type="button" className="btn" onClick={onExplore}>{t.keepExploring}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function LoginModal({ t, busy, onClose, loginPassword, loginGoogle, loginFreighter, loginKit, setupDemo, signer, signIn, run, toast, clearToast }: any) {
+  const [mode, setMode] = useState<"signin" | "signup">("signin");
+  const [u, setU] = useState(""); const [pw, setPw] = useState("");
+  const [walletOpen, setWalletOpen] = useState(false);
+  const [gid, setGid] = useState<string | null | undefined>(undefined);
+  const [local, setLocal] = useState("");
+  useEffect(() => { API.config().then((c) => setGid(c.google)).catch(() => setGid(null)); }, []);
+  useEffect(() => { const k = (e: KeyboardEvent) => e.key === "Escape" && onClose(); addEventListener("keydown", k); return () => removeEventListener("keydown", k); }, []);
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault(); clearToast(); setLocal("");
+    const user = u.trim().toLowerCase();
+    if (!/^[a-z0-9_.]{3,32}$/.test(user) || pw.length < 8) return setLocal(t.errors.bad_credentials_format);
+    loginPassword(user, pw, mode);
+  };
+  const err = local || (toast?.err ? toast.msg : "");
+  return (
+    <div className="modal-veil" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="modal login" role="dialog" aria-modal="true" aria-labelledby="login-title">
+        <button className="x" onClick={onClose} aria-label={t.close}>×</button>
+        <h2 className="h" id="login-title">{mode === "signup" ? t.signUpTitle : t.login}</h2>
+        {gid ? <><GoogleButton t={t} run={run} onCredential={loginGoogle} quiet /><p className="or" aria-hidden><span>{t.or}</span></p></> : null}
+        <form className="login-form" onSubmit={submit} noValidate>
+          <input aria-label={t.username} placeholder={t.username} autoComplete="username" autoCapitalize="none" value={u} onChange={(e) => setU(e.target.value)} />
+          <input aria-label={t.password} placeholder={t.password} type="password" autoComplete={mode === "signup" ? "new-password" : "current-password"} value={pw} onChange={(e) => setPw(e.target.value)} />
+          {err && <p className="login-err" role="alert">{err}</p>}
+          {busy && <p className="login-busy" role="status"><span className="dots" />{busy}</p>}
+          <button className="btn ink wide" disabled={!!busy}>{mode === "signup" ? t.signUpBtn : t.login}</button>
+        </form>
+        {!walletOpen ? <button className="btn wide ghost-btn" disabled={!!busy} onClick={() => setWalletOpen(true)}>{t.useWallet}</button> : (
+          <div className="wallet-opts">
+            <button className="btn wide" disabled={!!busy} onClick={loginFreighter}>{t.useTestAccounts}</button>
+            {signer?.kind === "local" && <button className="btn wide" disabled={!!busy} onClick={signIn}>{t.signIn}</button>}
+          </div>
+        )}
+        <p className="small login-foot">
+          {mode === "signin" ? <>{t.noAccount} <button className="link" onClick={() => { setMode("signup"); setLocal(""); clearToast(); }}>{t.register}</button></>
+            : <>{t.haveAccountQ} <button className="link" onClick={() => { setMode("signin"); setLocal(""); clearToast(); }}>{t.login}</button></>}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+// ---------- settings: everything crypto lives here ----------
+function Settings(ctx: any) {
+  const { t, me, signer, demo, signOut, tick, prepare, busy } = ctx;
+  const s = me.session;
+  const kind = s?.kind === "google" || s?.kind === "password" ? s.kind : s ? "wallet" : demo ? "demo" : "none";
+  const [bal, setBal] = useState<number | null | undefined>(undefined);
+  useEffect(() => { if (signer) S.usdcBalance(signer.address).then(setBal); }, [signer?.address, tick]);
+  return (
+    <section className="sheet settings">
+      <p className="label">{t.setTitle}</p>
+      <h2 className="h">{t.setTitle}</h2>
+      <p className="small">{t.setLede}</p>
+      <h3>{t.setAccountH}</h3>
+      <p>{t.setKind[kind]}</p>
+      {s && <p>{selfName(me, signer)}</p>}
+      {signer && (
+        <dl className="kv">
+          <div><dt>{t.balanceLabel}</dt><dd>{bal === undefined ? "…" : bal === null || bal === -1 ? t.noUsdc : `${money(bal)} · ${fmt(bal)} USD`}</dd></div>
+          <div><dt>{t.setWallet}</dt><dd className="mono wrap">{signer.address} <a href={accLink(signer.address)} target="_blank" rel="noreferrer">{t.setExplorer}</a></dd></div>
+          <div><dt>{t.setNetwork}</dt><dd>Hedera Testnet</dd></div>
+          <div><dt>{t.setContract}</dt><dd className="mono wrap">{CONTRACT_ID} <a href={accLink(CONTRACT_ID)} target="_blank" rel="noreferrer">{t.setExplorer}</a></dd></div>
+        </dl>
+      )}
+      {!signer && <dl className="kv"><div><dt>{t.setNetwork}</dt><dd>Hedera Testnet</dd></div><div><dt>{t.setContract}</dt><dd className="mono wrap">{CONTRACT_ID} <a href={accLink(CONTRACT_ID)} target="_blank" rel="noreferrer">{t.setExplorer}</a></dd></div></dl>}
+      <h3>{t.setMoneyH}</h3>
+      <p>{t.setMoney}</p>
+      <div id="dinero" className="ramps">
+        <h3>{t.rampsH}</h3>
+        <p>{t.rampsLede}</p>
+        {signer && <button className="btn ink wide faucet-btn" disabled={!!busy} onClick={prepare}>{t.addTestFunds}</button>}
+        {signer && <p className="small">{t.testFaucetHint}</p>}
+        <p className="label">{t.withdrawBank}</p>
+        <SoonList items={RAMPS} tag={t.moneySoon} hints={t} />
+      </div>
+      <Notifications {...ctx} />
+      <InstallApp t={t} />
+      {s && <button className="btn" onClick={signOut}>{t.setLogout}</button>}
+    </section>
+  );
+}
+
+function InstallApp({ t }: any) {
+  const [ev, setEv] = useState<any>((window as any).__installPrompt || null);
+  useEffect(() => { const f = (e: any) => { e.preventDefault(); (window as any).__installPrompt = e; setEv(e); }; addEventListener("beforeinstallprompt", f); return () => removeEventListener("beforeinstallprompt", f); }, []);
+  if (!ev) return null;
+  return <p><button className="btn" onClick={() => { ev.prompt(); setEv(null); }}>{t.installApp}</button></p>;
+}
+
+const b64u = (s: string) => { const p = s.replace(/-/g, "+").replace(/_/g, "/"); const r = atob(p + "=".repeat((4 - (p.length % 4)) % 4)); return Uint8Array.from(r, (c) => c.charCodeAt(0)); };
+function Notifications({ t, me, run, setToast, busy }: any) {
+  const [n, setN] = useState<API.Notif | null>(null);
+  const [cfg, setCfg] = useState<{ email: boolean; vapid: string | null } | null>(null);
+  const [email, setEmail] = useState(""); const [on, setOn] = useState(false);
+  const [pushOn, setPushOn] = useState(false);
+  useEffect(() => { API.config().then((c) => setCfg({ email: c.email, vapid: c.vapid })).catch(() => {}); }, []);
+  useEffect(() => { if (me.profile) API.getNotif().then((x) => { setN(x); setEmail(x.email); setOn(x.emailOn); }).catch(() => {}); }, [me.profile?.slug]);
+  useEffect(() => {
+    if (!me.session?.address) return setPushOn(false);
+    API.getInbox().then((b) => setPushOn(b.push > 0 && typeof Notification !== "undefined" && Notification.permission === "granted")).catch(() => {});
+  }, [me.session?.address]);
+  if (!me.session) return null;
+  const pushOk = "serviceWorker" in navigator && "PushManager" in window && !!cfg?.vapid;
+  const togglePush = (want: boolean) => run("…", async () => {
+    if (!want) {
+      const reg = await navigator.serviceWorker.ready;
+      await (await reg.pushManager.getSubscription())?.unsubscribe();
+      setPushOn(false);
+      return;
+    }
+    if (Notification.permission === "denied") throw new Error(t.notifPushDenied);
+    if ((await Notification.requestPermission()) !== "granted") throw new Error(t.notifPushDenied);
+    const reg = await navigator.serviceWorker.ready;
+    const sub = (await reg.pushManager.getSubscription()) || (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64u(cfg!.vapid!) }));
+    await API.pushSubscribe(sub.toJSON());
+    setPushOn(true);
+    setToast({ msg: t.notifPushDone });
+  });
+  return (
+    <div className="notif">
+      <h3>{t.notifH}</h3>
+      {me.profile ? (<>
+        <label className="check"><input type="checkbox" checked={on} onChange={(e) => setOn(e.target.checked)} /> {t.notifEmail}</label>
+        {on && <label>{t.notifEmailField}<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="tu@mail.com" /></label>}
+        <button className="btn" disabled={!!busy || !n} onClick={() => run("…", async () => { setN(await API.setNotif({ email, emailOn: on })); setToast({ msg: t.notifSaved }); })}>{t.notifSave}</button>
+        {cfg && !cfg.email && on && <p className="small hint">{t.notifEmailOff}</p>}
+      </>) : <p className="small">{t.notifNeedProfile}</p>}
+      <label className="check"><input type="checkbox" checked={pushOn} disabled={!pushOk || !!busy} onChange={(e) => togglePush(e.target.checked)} /> {t.notifPushPhone}</label>
+      {pushOk ? <p className="small">{t.notifPushPhoneHint}</p> : <p className="small hint">{t.notifPushNo}</p>}
+    </div>
+  );
+}
+
+// ---------- landing: what Adentu is, in plain words ----------
+function fitLandingHero(root: HTMLElement) {
+  const h1 = root.querySelector("h1") as HTMLElement | null;
+  const claim = root.querySelector(".claim") as HTMLElement | null;
+  const cta = root.querySelector(".cta-row") as HTMLElement | null;
+  if (!h1 || !claim) return;
+  const header = document.querySelector("header.top") as HTMLElement | null;
+  const topH = header ? Math.round(header.getBoundingClientRect().bottom) : 57;
+  root.style.setProperty("--top-h", `${topH}px`);
+  const avail = window.innerHeight - topH;
+  const cs = getComputedStyle(root);
+  const pad = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+  const budget = Math.max(120, avail - pad);
+  const box = (el: HTMLElement) => {
+    const s = getComputedStyle(el);
+    return el.offsetHeight + parseFloat(s.marginTop) + parseFloat(s.marginBottom);
+  };
+  const apply = (fs: number) => {
+    h1.style.fontSize = `${fs}px`;
+    claim.style.fontSize = `${Math.max(16, Math.min(28, Math.round(fs * 0.125)))}px`;
+  };
+  const overflowX = () => h1.scrollWidth > Math.ceil(h1.clientWidth) + 1 || h1.scrollWidth > root.clientWidth + 1;
+  const fits = (fs: number, withCta: boolean) => {
+    apply(fs);
+    if (overflowX()) return false;
+    return box(h1) + box(claim) + (withCta && cta ? box(cta) : 0) <= budget;
+  };
+  const search = (withCta: boolean) => {
+    let lo = 36, hi = Math.min(320, Math.floor(budget * 0.55)), best = 36;
+    if (!fits(lo, withCta)) return null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (fits(mid, withCta)) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    apply(best);
+    return best;
+  };
+  if (search(true) == null) search(false);
+}
+
+function Landing(ctx: any) {
+  const { t } = ctx;
+  const heroRef = useRef<HTMLElement>(null);
+  useEffect(() => { document.title = t.landTitle; }, [t]);
+  useLayoutEffect(() => {
+    const hero = heroRef.current;
+    if (!hero) return;
+    const fit = () => fitLandingHero(hero);
+    fit();
+    const ro = new ResizeObserver(fit);
+    ro.observe(hero);
+    document.fonts?.ready.then(fit);
+    addEventListener("resize", fit);
+    return () => { ro.disconnect(); removeEventListener("resize", fit); };
+  }, [t.landH1, t.landClaim]);
+  const katho = { slug: KATHO_SLUG, name: KATHO.name, avatar: KATHO.avatar, tagline: KATHO.tagline, place: KATHO.place, works: KATHO.works.slice(0, 3), types: KATHO.types };
+  return (
+    <>
+      <section className="hero landing-hero" ref={heroRef}>
+        <div className="sun" aria-hidden /><div className="band" aria-hidden /><div className="star" aria-hidden>★</div>
+        <h1>{t.landH1}</h1>
+        <p className="claim">{t.landClaim}</p>
+        <div className="cta-row">
+          <a className="btn ink" href={`/@${KATHO_SLUG}`}>{t.landCtaCommission}</a>
+          <a className="btn" href="/crear">{t.landCtaArtist}</a>
+        </div>
+      </section>
+      <section className="sheet steps">
+        <p className="label">{t.landStepsKicker}</p>
+        <ol className="steps-list">
+          {t.landSteps.map(([h, p]: [string, string], i: number) => (<li key={i}><span className="step-n" aria-hidden>{i + 1}</span><div><h3>{h}{(i === 1 || i === 2) && <AdentuMark className="seal-mark" />}</h3><p>{p}</p></div></li>))}
+        </ol>
+      </section>
+      <section className="sheet featured">
+        <p className="label">{t.landFeatured}</p>
+        <a className="feat" href={`/@${KATHO_SLUG}`}>
+          <img className="avatar" src={katho.avatar} alt="" width={84} height={84} />
+          <span><b>{katho.name}</b><span className="small">{[katho.tagline, katho.place].filter(Boolean).join(" · ")}</span></span>
+        </a>
+        <div className="feat-works">{katho.works.map((w) => <a key={w.src} href={`/@${KATHO_SLUG}`}><img src={w.src} alt={w.title} loading="lazy" /></a>)}</div>
+        <a className="btn wide" href={`/@${KATHO_SLUG}`}>{t.landSeeKatho}</a>
+      </section>
+      <section className="sheet cta-artist">
+        <p className="label">{t.landArtistKicker}</p>
+        <h2 className="h">{t.landArtistH}</h2>
+        <p>{t.landArtistP}</p>
+        <div className="cta-row"><a className="btn ink" href="/crear">{t.landCtaArtist}</a><a className="btn" href="/mis-encargos">{t.myCommissions}</a></div>
+      </section>
+      <LandDemo t={t} />
+    </>
+  );
+}
+
+/** Poster + controls at the end of the home page. The mp4 src is attached only after a pointer/play gesture so the first paint never fetches the file. */
+function LandDemo({ t }: { t: T }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  if (!DEMO_VIDEO_URL) return null;
+  const arm = () => {
+    const el = ref.current;
+    if (!el || el.getAttribute("src")) return;
+    el.src = DEMO_VIDEO_URL;
+    el.load();
+  };
+  return (
+    <section className="sheet land-demo">
+      <p className="label">{t.landDemoKicker}</p>
+      <h2 className="h">{t.landDemoH}</h2>
+      <div className="land-demo-frame">
+        <video ref={ref} controls preload="none" playsInline poster={DEMO_VIDEO_POSTER || undefined} onPointerDown={arm} onPlay={arm} />
+      </div>
+      {DEMO_VIDEO_YOUTUBE ? <p className="small"><a href={DEMO_VIDEO_YOUTUBE} target="_blank" rel="noreferrer">{t.landDemoYt} ↗</a></p> : null}
+    </section>
+  );
+}
+
+function CopyFields({ t, d, set }: any) {
+  const v: Record<string, string> = d.copy || {};
+  const up = (k: string, x: string) => { const n = { ...v, [k]: x }; if (!x.trim()) delete n[k]; set({ copy: n }); };
+  return (
+    <fieldset className="plain copy-fields">
+      <legend className="label">{t.copyH}</legend>
+      <p className="small hint">{t.copyHint}</p>
+      {COPY_KEYS.map((k) => (
+        <label key={k}>{t.copyLabels[k]}
+          {k === "commissionLede" || k === "donateText"
+            ? <textarea data-path={`copy.${k}`} rows={3} maxLength={LIMITS.copyLong} value={v[k] || ""} placeholder={t.pcopy[k]} onChange={(e) => up(k, e.target.value)} />
+            : <input data-path={`copy.${k}`} maxLength={LIMITS.copyShort} value={v[k] || ""} placeholder={t.pcopy[k]} onChange={(e) => up(k, e.target.value)} />}
+        </label>
+      ))}
+    </fieldset>
+  );
+}

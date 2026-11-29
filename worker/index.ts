@@ -1,0 +1,832 @@
+// Cloudflare Worker: serves the app plus a small API.
+// - TESTNET-ONLY test-USD faucet for demo accounts (balances in KV, logged on Hedera HCS)
+// - Artist profiles (KV), wallet login (signed challenge, SEP-53 style) with a cookie session
+// - Optional Google sign-in (ID token) when GOOGLE_CLIENT_ID is set
+// - Image uploads to R2, served from /media/*
+import { Buffer } from "node:buffer";
+import { CONTRACT_ID, FAUCET_LOAD_USDC, FAUCET_MAX_BALANCE_USDC } from "../src/config";
+import { IMAGE_TYPES, KATHO, KATHO_SLUG, LIMITS, RESERVED, SLUG_RE, checkProfile, validateProfile, type Artist } from "../src/artist";
+import { KATHO_EXAMPLES, type StoredReview } from "../src/reviews";
+import { ADDR_RE, addressOf, balanceOf, certificateJson, donate, faucet as escrowFaucet, guestOk, handleEscrow, parties as escrowParties, type DonateRec, type EscrowEnv } from "./escrow";
+import { legacy } from "./legacy";
+
+interface Env extends EscrowEnv { ASSETS: Fetcher; KV: KVNamespace; MEDIA: R2Bucket; GOOGLE_CLIENT_ID?: string; WALLET_KEY?: string; VAPID_PUBLIC?: string; VAPID_JWK?: string; EMAIL?: { send: (m: any) => Promise<any> }; EMAIL_FROM?: string; }
+/** kind: "wallet" = the user signs (Freighter / test keys); "google" | "password" = an embedded wallet signs on the server. */
+type Session = { address?: string; email?: string; username?: string; name?: string; kind?: "wallet" | "google" | "password" };
+
+const json = (d: unknown, status = 200, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(d), { status, headers: { "content-type": "application/json", "cache-control": "no-store", ...headers } });
+const COOKIE = "adentu_sess";
+const SESSION_TTL = 60 * 60 * 24 * 7;
+
+/** Guest accounts sign with their secret: the Worker checks it derives the address (test accounts only). */
+const verifySep53 = (address: string, _message: string, secret: string) => guestOk(address, secret);
+const rand = () => [...crypto.getRandomValues(new Uint8Array(24))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+async function getSession(req: Request, env: Env): Promise<Session | null> {
+  const m = (req.headers.get("cookie") || "").match(new RegExp(`${COOKIE}=([a-f0-9]{48})`));
+  if (!m) return null;
+  return (await env.KV.get(`sess:${m[1]}`, "json")) as Session | null;
+}
+async function newSession(env: Env, s: Session) {
+  const id = rand();
+  await env.KV.put(`sess:${id}`, JSON.stringify(s), { expirationTtl: SESSION_TTL });
+  return `${COOKIE}=${id}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_TTL}`;
+}
+
+async function getProfile(env: Env, slug: string): Promise<Artist | null> {
+  const v = (await env.KV.get(`profile:${slug}`, "json")) as Artist | null;
+  const base = v || (slug === KATHO_SLUG ? { ...KATHO } : null);
+  if (!base) return null;
+  const terms = (await env.KV.get(`terms:${slug}`, "json")) as Artist["terms"] | null;
+  if (terms) base.terms = terms;
+  return base;
+}
+async function saveTerms(env: Env, slug: string, terms: Artist["terms"] | undefined) {
+  if (!terms) return;
+  await env.KV.put(`terms:${slug}`, JSON.stringify(terms));
+}
+async function slugByAddress(env: Env, address: string) {
+  if (address === KATHO.address && !(await env.KV.get(`profile:${KATHO_SLUG}`))) return KATHO_SLUG;
+  return env.KV.get(`addr:${address}`);
+}
+const canEdit = (s: Session | null, p: Artist) => !!s && ((!!s.address && s.address === p.address) || (!!s.email && !!p.googleEmail && s.email.toLowerCase() === p.googleEmail.toLowerCase()));
+const publicProfile = (p: Artist) => { const { googleEmail, ...rest } = p; return { ...rest, hasGoogle: !!googleEmail }; };
+
+async function faucet(req: Request, env: Env) {
+  const { address } = (await req.json().catch(() => ({}))) as { address?: string };
+  return escrowFaucet(env, String(address || ""), FAUCET_LOAD_USDC, FAUCET_MAX_BALANCE_USDC);
+}
+
+// ---- embedded accounts for Google / username+password sign-ins ----
+// No key to keep: the Worker's Hedera operator signs on chain for every account. Each owner gets a stable app address.
+const b64 = (u: ArrayBuffer | Uint8Array) => Buffer.from(u instanceof Uint8Array ? u : new Uint8Array(u)).toString("base64");
+const unb64 = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(Buffer.from(s, "base64"));
+type Vault = { address: string; created: number };
+async function walletFor(env: Env, owner: string): Promise<{ address: string }> {
+  const k = `wallet:${owner}`;
+  let v = (await env.KV.get(k, "json")) as Vault | null;
+  if (!v) {
+    const secret = [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    v = { address: await addressOf(secret), created: Date.now() };
+    await env.KV.put(k, JSON.stringify(v));
+  }
+  return { address: v.address };
+}
+const ownerOf = (s: Session) => (s.kind === "google" && s.email ? `g:${s.email}` : s.kind === "password" && s.username ? `u:${s.username}` : null);
+async function pbkdf2(password: string, salt: Uint8Array<ArrayBuffer>) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  return b64(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 100000 }, key, 256));
+}
+const USER_RE = /^[a-z0-9_.]{3,32}$/;
+async function passwordAuth(req: Request, env: Env): Promise<Response> {
+  const b = (await req.json().catch(() => null)) as { username?: string; password?: string; mode?: string } | null;
+  const username = String(b?.username || "").trim().toLowerCase(), password = String(b?.password || "");
+  if (!USER_RE.test(username) || password.length < 8 || password.length > 200) return json({ error: "bad_credentials_format" }, 400);
+  const ip = req.headers.get("cf-connecting-ip") || "x";
+  const rl = `rl:${username}:${ip}`;
+  const tries = Number((await env.KV.get(rl)) || 0);
+  if (tries >= 8) return json({ error: "too_many" }, 429);
+  const uk = `user:${username}`;
+  const u = (await env.KV.get(uk, "json")) as { salt: string; hash: string } | null;
+  if (b?.mode === "signup") {
+    if (u) return json({ error: "user_taken" }, 409);
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    await env.KV.put(uk, JSON.stringify({ salt: b64(salt), hash: await pbkdf2(password, salt), created: Date.now() }));
+  } else {
+    // constant work whether or not the user exists
+    const h = await pbkdf2(password, u ? unb64(u.salt) : new Uint8Array(16));
+    if (!u || h !== u.hash) { await env.KV.put(rl, String(tries + 1), { expirationTtl: 600 }); return json({ error: "bad_credentials" }, 403); }
+  }
+  const w = await walletFor(env, `u:${username}`);
+  await rememberLabel(env, w.address, username);
+  return json({ ok: true, address: w.address }, 200, { "set-cookie": await newSession(env, { kind: "password", username, address: w.address, name: username }) });
+}
+/** Artists without a profile (e.g. the demo's test artist) have no published prices to check. */
+async function priceMatches(env: Env, artist: string, total: bigint, royaltyBps: number): Promise<boolean> {
+  const slug = await slugByAddress(env, artist);
+  const prof = slug ? await getProfile(env, slug) : null;
+  return !prof || prof.types.some((t) => BigInt(Math.round(t.priceUsdc * 1e7)) === total && Math.round(t.royaltyPct * 100) === royaltyBps);
+}
+const sha256hex = async (t: string) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t)))].map((x) => x.toString(16).padStart(2, "0")).join("");
+/** A 400 that names the field (path), the rule and the limit, and leaves the reason in the logs (never the body). */
+function rejectProfile(p: Artist, slug = p?.slug): Response | null {
+  const pr = checkProfile(p);
+  if (!pr) return null;
+  console.warn(`profile rejected slug=${slug} path=${pr.path} rule=${pr.rule}${pr.limit === undefined ? "" : ` limit=${pr.limit}`}`);
+  return json({ error: `invalid_${validateProfile(p)}`, field: pr.path, rule: pr.rule, limit: pr.limit }, 400);
+}
+
+/** Every profile change carries a proof over the exact body (sha256):
+ *  for Google/password accounts the session itself; for guests, their secret (header x-adentu-sig). */
+async function profileProof(req: Request, env: Env, s: Session, slug: string, body: string): Promise<{ ok: boolean; proof?: any }> {
+  const digest = await sha256hex(body);
+  const owner = ownerOf(s);
+  if (owner) {
+    const w = await walletFor(env, owner);
+    return { ok: true, proof: { by: w.address, kind: s.kind, slug, digest, at: Date.now() } };
+  }
+  const sig = req.headers.get("x-adentu-sig");
+  if (!s.address || !sig) return { ok: false };
+  const ok = await verifySep53(s.address, "", sig);
+  return ok ? { ok: true, proof: { by: s.address, kind: "wallet", slug, digest, at: Date.now() } } : { ok: false };
+}
+
+// ---- Google ID token: verified locally against Google's JWKS (RS256; aud, iss, exp) ----
+let jwksCache: { at: number; keys: any[] } | null = null;
+const b64uDec = (s: string) => Uint8Array.from(Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/"), "base64"));
+const b64uEnc = (u: Uint8Array | ArrayBuffer) => Buffer.from(u instanceof Uint8Array ? u : new Uint8Array(u)).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+async function rememberLabel(env: Env, address: string, name?: string) {
+  const n = String(name || "").trim().slice(0, 80);
+  if (address && n) await env.KV.put(`label:${address}`, n);
+}
+async function verifyGoogle(token: string, aud: string): Promise<{ email: string; name?: string } | null> {
+  const [h, p, sg] = token.split(".");
+  if (!h || !p || !sg) return null;
+  const head = JSON.parse(Buffer.from(b64uDec(h)).toString()), claims = JSON.parse(Buffer.from(b64uDec(p)).toString());
+  if (head.alg !== "RS256") return null;
+  if (!jwksCache || Date.now() - jwksCache.at > 3600_000) jwksCache = { at: Date.now(), keys: ((await (await fetch("https://www.googleapis.com/oauth2/v3/certs")).json()) as any).keys };
+  const jwk = jwksCache.keys.find((k) => k.kid === head.kid);
+  if (!jwk) return null;
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64uDec(sg), new TextEncoder().encode(`${h}.${p}`));
+  const now = Date.now() / 1000;
+  if (!ok || claims.aud !== aud || !["accounts.google.com", "https://accounts.google.com"].includes(claims.iss) || !(claims.exp > now) || claims.email_verified !== true || !claims.email) return null;
+  const name = String(claims.name || claims.given_name || "").trim().slice(0, 80);
+  return { email: String(claims.email).toLowerCase(), name: name || undefined };
+}
+
+// ---- notifications: in-app inbox (KV per wallet) + email + web push (VAPID, no payload) ----
+type Notif = { email: string; emailOn: boolean; subs: { endpoint: string }[]; latest?: { id: number; title: string; body?: string; href?: string; at: number; slug: string } };
+type InboxItem = { id: string; at: number; kind: string; title: string; href: string; read: boolean; commissionId: number };
+type Inbox = { items: InboxItem[]; subs: { endpoint: string }[] };
+const INBOX_KINDS = new Set(["commissioned", "accepted", "sketches", "sketches_ok", "jpg", "finals", "cert", "review", "extension", "extension_ok", "extension_no"]);
+const getNotif = async (env: Env, slug: string) => ((await env.KV.get(`notif:${slug}`, "json")) as Notif | null) || { email: "", emailOn: false, subs: [] };
+const getInbox = async (env: Env, address: string): Promise<Inbox> => ((await env.KV.get(`inbox:${address}`, "json")) as Inbox | null) || { items: [], subs: [] };
+const targetOf = (kind: string, artist: string, collector: string) => {
+  if (kind === "commissioned" || kind === "sketches_ok" || kind === "review" || kind === "extension_ok" || kind === "extension_no") return artist;
+  return collector;
+};
+async function vapidAuth(env: Env, endpoint: string) {
+  const jwk = JSON.parse(env.VAPID_JWK!);
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  const enc = (o: unknown) => b64uEnc(new TextEncoder().encode(JSON.stringify(o)));
+  const unsigned = `${enc({ typ: "JWT", alg: "ES256" })}.${enc({ aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: "https://adentu.lulox.com.ar" })}`;
+  const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, new TextEncoder().encode(unsigned));
+  return `vapid t=${unsigned}.${b64uEnc(sig)}, k=${env.VAPID_PUBLIC}`;
+}
+async function sendPush(env: Env, n: Notif): Promise<{ sent: number; gone: string[] }> {
+  if (!env.VAPID_JWK || !env.VAPID_PUBLIC) return { sent: 0, gone: [] };
+  let sent = 0; const gone: string[] = [];
+  await Promise.all(n.subs.map(async (s) => {
+    try {
+      const r = await fetch(s.endpoint, { method: "POST", headers: { TTL: "86400", Urgency: "high", Authorization: await vapidAuth(env, s.endpoint), "Content-Length": "0" } });
+      if (r.status === 404 || r.status === 410) gone.push(s.endpoint); else if (r.ok) sent++;
+    } catch {}
+  }));
+  return { sent, gone };
+}
+async function commissionHref(env: Env, id: number, artist: string): Promise<{ slug: string; href: string }> {
+  const meta = (await env.KV.get(`cmeta:${CONTRACT_ID}:${id}`, "json")) as { slug?: string } | null;
+  const slug = meta?.slug || (await slugByAddress(env, artist)) || KATHO_SLUG;
+  return { slug, href: `/@${slug}#/encargo/${id}` };
+}
+const PUSH_COPY: Record<string, (title: string, id: number) => { title: string; body: string }> = {
+  commissioned: (title, id) => ({ title: `Nuevo encargo Nº ${id}`, body: title }),
+  accepted: (title) => ({ title: "Aceptaron tu encargo", body: title }),
+  sketches: (title) => ({ title: "Llegaron los bocetos", body: title }),
+  sketches_ok: (title) => ({ title: "Aprobaron los bocetos", body: title }),
+  jpg: (title) => ({ title: "Llegó el JPG", body: title }),
+  finals: (title) => ({ title: "Llegaron los finales", body: title }),
+  cert: (title) => ({ title: "Ya está el certificado", body: title }),
+  review: (title) => ({ title: "Dejaron una reseña", body: title }),
+  extension: (title) => ({ title: "Pidieron una prórroga", body: title }),
+  extension_ok: (title) => ({ title: "Aceptaron la prórroga", body: title }),
+  extension_no: (title) => ({ title: "No aceptaron la prórroga", body: title }),
+};
+async function deliverAlert(env: Env, address: string, item: InboxItem, latest: NonNullable<Notif["latest"]>): Promise<number> {
+  const box = await getInbox(env, address);
+  box.items = [item, ...box.items.filter((x) => x.id !== item.id)].slice(0, 80);
+  const pushTargets: { endpoint: string }[] = [...box.subs];
+  const slug = await slugByAddress(env, address);
+  let artistNotif: Notif | null = null;
+  if (slug) {
+    artistNotif = await getNotif(env, slug);
+    artistNotif.latest = latest;
+    for (const sub of artistNotif.subs) if (!pushTargets.some((s) => s.endpoint === sub.endpoint)) pushTargets.push(sub);
+  }
+  const packed: Notif = { email: "", emailOn: false, subs: pushTargets, latest };
+  const push = await sendPush(env, packed);
+  box.subs = box.subs.filter((s) => !push.gone.includes(s.endpoint));
+  await env.KV.put(`inbox:${address}`, JSON.stringify(box));
+  if (slug && artistNotif) {
+    artistNotif.subs = artistNotif.subs.filter((s) => !push.gone.includes(s.endpoint));
+    await env.KV.put(`notif:${slug}`, JSON.stringify(artistNotif));
+  }
+  return push.sent;
+}
+async function postAlert(env: Env, kind: string, id: number, c: { artist: string; collector: string; title: string }): Promise<{ ok: true; push: number; to: string }> {
+  const to = targetOf(kind, c.artist, c.collector);
+  const { slug, href } = await commissionHref(env, id, c.artist);
+  const copy = (PUSH_COPY[kind] || PUSH_COPY.commissioned)(c.title, id);
+  const at = Date.now();
+  const item: InboxItem = { id: `${kind}:${id}:${at}`, at, kind, title: c.title, href, read: false, commissionId: id };
+  const latest = { id, title: copy.title, body: copy.body, href, at, slug };
+  const sent = await deliverAlert(env, to, item, latest);
+  return { ok: true, push: sent, to };
+}
+async function notifyCommission(req: Request, env: Env): Promise<Response> {
+  const b = (await req.json().catch(() => null)) as { id?: number } | null;
+  const id = Number(b?.id);
+  if (!Number.isInteger(id) || id <= 0) return json({ error: "bad_request" }, 400);
+  const doneKey = `notified:${CONTRACT_ID}:${id}`;
+  if (await env.KV.get(doneKey)) return json({ ok: true, already: true });
+  const c = await commissionParties(env, id);
+  if (!c) return json({ error: "not_found" }, 404);
+  await env.KV.put(doneKey, "1", { expirationTtl: 60 * 60 * 24 * 90 });
+  const out = await postAlert(env, "commissioned", id, c);
+  const slug = (await commissionHref(env, id, c.artist)).slug;
+  let mailed = false;
+  const n = await getNotif(env, slug);
+  if (n.emailOn && n.email && env.EMAIL && env.EMAIL_FROM) {
+    const link = `https://adentu.lulox.com.ar/@${slug}#/encargo/${id}`;
+    try {
+      await env.EMAIL.send({ to: n.email, from: { email: env.EMAIL_FROM, name: "Adentu" }, subject: `Nuevo encargo #${id} en Adentu`,
+        text: `Te hicieron un encargo: ${c.title}\n\nMiralo y aceptalo acá: ${link}\n\nPodés apagar estos avisos en Configuración.`,
+        html: `<p>Te hicieron un encargo: <b>${c.title.replace(/[<>&]/g, "")}</b></p><p><a href="${link}">Ver el encargo</a></p><p style="color:#777">Podés apagar estos avisos en Configuración.</p>` });
+      mailed = true;
+    } catch {}
+  }
+  return json({ ok: true, push: out.push, mailed });
+}
+async function notifyEvent(req: Request, env: Env): Promise<Response> {
+  const s = await getSession(req, env);
+  if (!s?.address) return json({ error: "login" }, 401);
+  const b = (await req.json().catch(() => null)) as { id?: number; kind?: string } | null;
+  const id = Number(b?.id);
+  const kind = String(b?.kind || "");
+  if (!Number.isInteger(id) || id <= 0 || !INBOX_KINDS.has(kind) || kind === "commissioned") return json({ error: "bad_request" }, 400);
+  const c = await commissionParties(env, id);
+  if (!c) return json({ error: "not_found" }, 404);
+  if (s.address !== c.artist && s.address !== c.collector) return json({ error: "forbidden" }, 403);
+  const to = targetOf(kind, c.artist, c.collector);
+  if (s.address === to) return json({ error: "forbidden" }, 403);
+  const dedupe = `notified:${CONTRACT_ID}:${id}:${kind}`;
+  if (await env.KV.get(dedupe)) return json({ ok: true, already: true });
+  await env.KV.put(dedupe, "1", { expirationTtl: 60 * 60 * 24 * 90 });
+  return json(await postAlert(env, kind, id, c));
+}
+async function readInbox(req: Request, env: Env): Promise<Response> {
+  const s = await getSession(req, env);
+  if (!s?.address) return json({ error: "login" }, 401);
+  const box = await getInbox(env, s.address);
+  if (req.method === "GET") return json({ items: box.items, unread: box.items.filter((x) => !x.read).length, push: box.subs.length });
+  const b = (await req.json().catch(() => null)) as { id?: string; all?: boolean } | null;
+  if (b?.all) box.items = box.items.map((x) => ({ ...x, read: true }));
+  else if (b?.id) box.items = box.items.map((x) => (x.id === b.id ? { ...x, read: true } : x));
+  else return json({ error: "bad_request" }, 400);
+  await env.KV.put(`inbox:${s.address}`, JSON.stringify(box));
+  return json({ items: box.items, unread: box.items.filter((x) => !x.read).length, push: box.subs.length });
+}
+/** The profile this session may edit: by wallet address, or by the Google email the profile lists (Katho: kathonejo@gmail.com). */
+async function ownedProfile(env: Env, s: Session | null): Promise<Artist | null> {
+  if (!s) return null;
+  let slug = s.address ? await slugByAddress(env, s.address) : null;
+  if (!slug && s.email) slug = s.email === KATHO.googleEmail ? KATHO_SLUG : await env.KV.get(`email:${s.email}`);
+  const prof = slug ? await getProfile(env, slug) : null;
+  return prof && canEdit(s, prof) ? prof : null;
+}
+async function notifySettings(req: Request, env: Env): Promise<Response> {
+  const s = await getSession(req, env);
+  const prof = await ownedProfile(env, s);
+  if (!s || !prof || !canEdit(s, prof)) return json({ error: "not_owner" }, 403);
+  const n = await getNotif(env, prof.slug);
+  if (req.method === "PUT") {
+    const b = (await req.json().catch(() => null)) as { email?: string; emailOn?: boolean } | null;
+    const email = String(b?.email || "").trim().toLowerCase().slice(0, 200);
+    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json({ error: "invalid" }, 400);
+    n.email = email; n.emailOn = !!b?.emailOn && !!email;
+    await env.KV.put(`notif:${prof.slug}`, JSON.stringify(n));
+  }
+  const box = s.address ? await getInbox(env, s.address) : { items: [], subs: [] };
+  return json({ email: n.email, emailOn: n.emailOn, push: Math.max(n.subs.length, box.subs.length) });
+}
+async function pushSubscribe(req: Request, env: Env): Promise<Response> {
+  const s = await getSession(req, env);
+  if (!s?.address) return json({ error: "login" }, 401);
+  const b = (await req.json().catch(() => null)) as { endpoint?: string } | null;
+  const ep = String(b?.endpoint || "");
+  if (!/^https:\/\//.test(ep) || ep.length > 1000) return json({ error: "bad_request" }, 400);
+  const box = await getInbox(env, s.address);
+  if (!box.subs.some((x) => x.endpoint === ep)) box.subs = [...box.subs, { endpoint: ep }].slice(-10);
+  await env.KV.put(`inbox:${s.address}`, JSON.stringify(box));
+  const prof = await ownedProfile(env, s);
+  if (prof) {
+    const n = await getNotif(env, prof.slug);
+    if (!n.subs.some((x) => x.endpoint === ep)) n.subs = [...n.subs, { endpoint: ep }].slice(-10);
+    await env.KV.put(`notif:${prof.slug}`, JSON.stringify(n));
+  }
+  return json({ ok: true, push: box.subs.length });
+}
+/** The service worker asks what the last push was about (pushes carry no payload). */
+async function notifyLatest(req: Request, env: Env): Promise<Response> {
+  const s = await getSession(req, env);
+  if (s?.address) {
+    const box = await getInbox(env, s.address);
+    const last = box.items[0];
+    if (last) {
+      const copy = (PUSH_COPY[last.kind] || PUSH_COPY.commissioned)(last.title, last.commissionId);
+      const slug = (last.href.match(/^\/@([^#/]+)/) || [])[1] || "";
+      return json({ latest: { id: last.commissionId, title: copy.title, body: copy.body, href: last.href, at: last.at, slug, kind: last.kind } });
+    }
+  }
+  const prof = await ownedProfile(env, s);
+  if (!prof) return json({ latest: null });
+  return json({ latest: (await getNotif(env, prof.slug)).latest || null });
+}
+
+// ---- commission journal ("bitácora del taller"): notes, sketches and free progress marks by the artist ----
+type Entry = { at: number; kind: "note" | "sketch" | "progress" | "registry"; text: string; img?: string; hash?: string };
+const KINDS = new Set(["note", "sketch", "progress", "registry"]);
+async function commissionParties(env: Env, id: number): Promise<{ artist: string; collector: string; title: string; status: number; work_url: string; created_at: number } | null> {
+  return escrowParties(env, id);
+}
+async function journal(req: Request, env: Env, id: number): Promise<Response> {
+  const key = `journal:${CONTRACT_ID}:${id}`;
+  const list = ((await env.KV.get(key, "json")) as Entry[] | null) || [];
+  if (req.method === "GET") return json({ entries: list });
+  if (req.method !== "POST") return json({ error: "method" }, 405);
+  const sess = await getSession(req, env);
+  if (!sess?.address) return json({ error: "login_wallet" }, 401);
+  const parties = await commissionParties(env, id);
+  if (!parties) return json({ error: "not_found" }, 404);
+  if (parties.artist !== sess.address) return json({ error: "not_artist" }, 403);
+  const b = (await req.json().catch(() => null)) as Partial<Entry> | null;
+  const text = String(b?.text || "").trim().slice(0, 600);
+  const kind = String(b?.kind || "note");
+  const img = b?.img ? String(b.img) : undefined;
+  if (!KINDS.has(kind) || (!text && !img) || (img && !img.startsWith("/media/")) || list.length >= 60) return json({ error: "invalid" }, 400);
+  const e: Entry = { at: Date.now(), kind: kind as Entry["kind"], text, ...(img ? { img } : {}), ...(b?.hash ? { hash: String(b.hash).slice(0, 80) } : {}) };
+  list.push(e);
+  await env.KV.put(key, JSON.stringify(list));
+  return json({ entries: list });
+}
+
+// ---- collector network: follow artists, artist directory ----
+const whoKey = (s: Session | null) => (s?.address ? `follow:${s.address}` : s?.email ? `follow:${s.email.toLowerCase()}` : null);
+async function follows(req: Request, env: Env, slug?: string): Promise<Response> {
+  const sess = await getSession(req, env);
+  const key = whoKey(sess);
+  if (!key) return req.method === "GET" ? json({ slugs: [], session: false }) : json({ error: "login_wallet" }, 401);
+  let list = ((await env.KV.get(key, "json")) as string[] | null) || [];
+  if (req.method === "POST" && slug) {
+    if (!(await getProfile(env, slug))) return json({ error: "not_found" }, 404);
+    if (!list.includes(slug)) list = [slug, ...list].slice(0, 200);
+    await env.KV.put(key, JSON.stringify(list));
+  } else if (req.method === "DELETE" && slug) {
+    list = list.filter((x) => x !== slug);
+    await env.KV.put(key, JSON.stringify(list));
+  }
+  const profiles = (await Promise.all(list.map((s) => getProfile(env, s)))).filter(Boolean) as Artist[];
+  return json({ slugs: list, session: true, profiles: profiles.map(card) });
+}
+const card = (p: Artist) => ({ slug: p.slug, name: p.name, avatar: p.avatar, tagline: p.tagline, place: p.place, works: p.works.slice(0, 4), types: p.types.map((t) => ({ id: t.id, name: t.name, priceUsdc: t.priceUsdc, color: t.color })) });
+async function directory(env: Env): Promise<Response> {
+  const l = await env.KV.list({ prefix: "profile:", limit: 100 });
+  const ps = (await Promise.all(l.keys.map((k) => env.KV.get(k.name, "json")))).filter(Boolean) as Artist[];
+  if (!ps.some((p) => p.slug === KATHO_SLUG)) ps.unshift(KATHO);
+  // automated test artists (e2e "prueba…") stay reachable by URL but out of the directory
+  return json({ profiles: ps.filter((p) => !/^prueba/.test(p.slug) && p.kind !== "collector").map(card) });
+}
+
+
+// ---- reviews and accepted-terms snapshots ----
+function okImg(u: string) {
+  return !u || /^(https:\/\/|\/media\/|\/katho\/)/.test(u);
+}
+async function displayName(env: Env, address: string, sess: Session | null): Promise<string> {
+  const slug = await slugByAddress(env, address);
+  if (slug) {
+    const p = await getProfile(env, slug);
+    if (p?.name?.trim()) return p.name.trim();
+  }
+  const label = await env.KV.get(`label:${address}`);
+  if (label?.trim()) return label.trim();
+  if (sess?.name?.trim()) return sess.name.trim();
+  if (sess?.username?.trim()) return sess.username.trim();
+  const local = (sess?.email || "").split("@")[0];
+  if (local) return local;
+  return "Coleccionista";
+}
+function mapExample(e: (typeof KATHO_EXAMPLES)[number]) {
+  return { id: e.id, sample: true, name: e.name, type: e.type, typeEn: e.typeEn, img: e.img, date: e.date, stars: e.stars, text: e.text, textEn: e.textEn };
+}
+async function reviews(req: Request, env: Env, slug: string): Promise<Response> {
+  if (!SLUG_RE.test(slug)) return json({ error: "not_found" }, 404);
+  const prof = await getProfile(env, slug);
+  if (!prof) return json({ error: "not_found" }, 404);
+  const stored = ((await env.KV.get(`reviews:${slug}`, "json")) as StoredReview[] | null) || [];
+  const examples = slug === KATHO_SLUG ? KATHO_EXAMPLES.map(mapExample) : [];
+  const reals = stored.map((r) => ({
+    id: `c:${r.commissionId}`, name: r.name, type: r.type, typeEn: r.type, img: r.img || "", date: r.date, stars: r.stars, text: r.text, textEn: r.text, commissionId: r.commissionId,
+  }));
+  if (req.method === "GET") return json({ items: [...reals, ...examples] });
+  if (req.method !== "PUT") return json({ error: "method" }, 405);
+  const b = (await req.json().catch(() => null)) as { commissionId?: number; stars?: number; text?: string; address?: string; signature?: string } | null;
+  const id = Number(b?.commissionId);
+  const stars = Number(b?.stars);
+  const text = String(b?.text || "").trim();
+  if (!Number.isInteger(id) || id < 1 || !Number.isInteger(stars) || stars < 1 || stars > 5 || text.length < 4 || text.length > 280) return json({ error: "invalid" }, 400);
+  const parties = await commissionParties(env, id);
+  if (!parties) return json({ error: "not_found" }, 404);
+  if (parties.status !== 6) return json({ error: "not_done" }, 403);
+  const sess = await getSession(req, env);
+  let collector = "";
+  if (sess?.address && sess.address === parties.collector) collector = sess.address;
+  else if (b?.signature && b.address === parties.collector) {
+    const d = await sha256hex(text);
+    if (await verifySep53(parties.collector, `Adentu review\n${slug}\n${id}\n${stars}\n${d}`, b.signature)) collector = parties.collector;
+  }
+  if (!collector) return json({ error: "not_collector" }, 403);
+  const meta = (await env.KV.get(`cmeta:${CONTRACT_ID}:${id}`, "json")) as { slug?: string } | null;
+  if (parties.artist !== prof.address && meta?.slug !== slug) return json({ error: "not_collector" }, 403);
+  const name = await displayName(env, collector, sess);
+  const date = parties.created_at ? new Date(parties.created_at * 1000).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10);
+  const img = okImg(parties.work_url) ? parties.work_url : "";
+  const type = String(parties.title || "").split(" · ")[0] || String(parties.title || "Encargo");
+  const next: StoredReview = { commissionId: id, stars, text, name, type, date, ...(img ? { img } : {}) };
+  const list = stored.filter((r) => r.commissionId !== id);
+  list.unshift(next);
+  await env.KV.put(`reviews:${slug}`, JSON.stringify(list.slice(0, 200)));
+  try { await postAlert(env, "review", id, parties); } catch {}
+  return json({ ok: true });
+}
+async function commissionTerms(req: Request, env: Env, id: number): Promise<Response> {
+  const key = `cmeta:${CONTRACT_ID}:${id}`;
+  if (req.method === "GET") {
+    const v = (await env.KV.get(key, "json")) as { slug?: string; hash: string; text?: string; at?: number; shipping?: "none" | "coordinate" } | null;
+    return json(v);
+  }
+  if (req.method !== "POST") return json({ error: "method" }, 405);
+  const existing = (await env.KV.get(key, "json")) as { hash: string } | null;
+  if (existing?.hash) return json({ ok: true, ...existing });
+  const parties = await commissionParties(env, id);
+  if (!parties) return json({ error: "not_found" }, 404);
+  const b = (await req.json().catch(() => null)) as { hash?: string; text?: string; slug?: string; address?: string; signature?: string; shipping?: string } | null;
+  const text = String(b?.text || "").slice(0, 8000);
+  const hash = String(b?.hash || "").toLowerCase().replace(/[^0-9a-f]/g, "");
+  const slug = String(b?.slug || "").toLowerCase();
+  if (hash.length !== 64 || (await sha256hex(text)) !== hash) return json({ error: "invalid" }, 400);
+  if (slug && !SLUG_RE.test(slug)) return json({ error: "invalid" }, 400);
+  const sess = await getSession(req, env);
+  let ok = !!(sess?.address && sess.address === parties.collector);
+  if (!ok && b?.signature && b.address === parties.collector) {
+    ok = await verifySep53(parties.collector, `Adentu terms\n${id}\n${hash}`, b.signature);
+  }
+  if (!ok) return json({ error: "not_collector" }, 403);
+  const shipping = b?.shipping === "coordinate" || b?.shipping === "none" ? b.shipping : undefined;
+  const rec = { slug, hash, text, at: Date.now(), ...(shipping ? { shipping } : {}) };
+  await env.KV.put(key, JSON.stringify(rec));
+  return json({ ok: true, hash, slug, ...(shipping ? { shipping } : {}) });
+}
+
+const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+function absUrl(origin: string, u: string) {
+  if (!u) return `${origin}/icons/icon-512.png`;
+  if (/^https?:\/\//i.test(u)) return u;
+  return origin + (u.startsWith("/") ? u : `/${u}`);
+}
+async function profileHtml(req: Request, env: Env, url: URL): Promise<Response> {
+  const res = await env.ASSETS.fetch(new Request(new URL("/", url), req));
+  const html = await res.text();
+  const raw = decodeURIComponent(url.pathname.replace(/^\/@|^\/%40/, "")).split("/")[0].toLowerCase();
+  const prof = SLUG_RE.test(raw) ? await getProfile(env, raw) : null;
+  if (!prof) return new Response(html, { status: res.status, headers: { "content-type": "text/html; charset=utf-8" } });
+  const origin = url.origin;
+  const img = absUrl(origin, prof.avatar);
+  const title = esc(`${prof.name} · Adentu`);
+  const desc = esc(([prof.tagline, prof.place].filter(Boolean).join(" · ") || (prof.bio || "").slice(0, 180)).trim());
+  const page = `${origin}/@${prof.slug}`;
+  const tags = `<meta property="og:type" content="profile"/>
+<meta property="og:site_name" content="Adentu"/>
+<meta property="og:title" content="${title}"/>
+<meta property="og:description" content="${desc}"/>
+<meta property="og:url" content="${page}"/>
+<meta property="og:image" content="${esc(img)}"/>
+<meta property="og:image:alt" content="${esc(prof.name)}"/>
+<meta name="twitter:card" content="summary_large_image"/>
+<meta name="twitter:title" content="${title}"/>
+<meta name="twitter:description" content="${desc}"/>
+<meta name="twitter:image" content="${esc(img)}"/>
+`;
+  let out = html.replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`);
+  out = out.replace(/<meta property="og:[^"]+" content="[^"]*"\s*\/?>/g, "");
+  out = out.replace("</head>", `${tags}\n</head>`);
+  return new Response(out, { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=60" } });
+}
+
+
+const HASH_RE = /^[\w.@-]{6,80}$/;
+const BOARD_TTL = 90;
+const BOARD_TOP = 10;
+
+type DonorRow = { rank: number; amount: number; name?: string; slug?: string; address: string; hash: string };
+
+const isPrueba = (s: string) => /prueba/i.test(s) || /^e2e[_-]?/i.test(s);
+const money2 = (n: number) => Math.round(n * 100) / 100;
+function isE2eJunk(amounts: number[], hasProfile: boolean) {
+  if (hasProfile) return false;
+  const xs = amounts.map(money2);
+  return xs.length <= 2 && xs.includes(1.5) && xs.every((x) => x === 1.5 || x === 3);
+}
+
+async function storedDonations(env: Env, artist: string): Promise<DonateRec[]> {
+  const listed = await env.KV.list({ prefix: `donate:${artist}:`, limit: 200 });
+  const out: DonateRec[] = [];
+  for (const k of listed.keys) {
+    const v = (await env.KV.get(k.name, "json")) as DonateRec | null;
+    if (v && HASH_RE.test(v.hash) && v.from && v.amount > 0) out.push(v);
+  }
+  return out;
+}
+
+async function buildBoard(env: Env, artist: string): Promise<DonorRow[]> {
+  const [chain, stored] = [[] as DonateRec[], await storedDonations(env, artist)];
+  const byHash = new Map<string, DonateRec>();
+  for (const r of [...chain, ...stored]) if (!byHash.has(r.hash)) byHash.set(r.hash, r);
+  const byDonor = new Map<string, { amount: number; amounts: number[]; hash: string; at: number }>();
+  for (const r of byHash.values()) {
+    const cur = byDonor.get(r.from) || { amount: 0, amounts: [], hash: r.hash, at: r.at };
+    cur.amount += r.amount;
+    cur.amounts.push(r.amount);
+    if (r.at >= cur.at) { cur.hash = r.hash; cur.at = r.at; }
+    byDonor.set(r.from, cur);
+  }
+  const rows: DonorRow[] = [];
+  for (const [address, g] of byDonor) {
+    const slug = (await slugByAddress(env, address)) || undefined;
+    const prof = slug ? await getProfile(env, slug) : null;
+    const label = (await env.KV.get(`label:${address}`)) || "";
+    if (isPrueba(slug || "") || isPrueba(prof?.name || "") || isPrueba(label) || isPrueba(prof?.slug || "")) continue;
+    if (isE2eJunk(g.amounts, !!(prof || slug))) continue;
+    const name = (prof?.name || label || "").trim() || undefined;
+    rows.push({ rank: 0, amount: money2(g.amount), name, slug: prof?.slug || slug, address, hash: g.hash });
+  }
+  rows.sort((a, b) => b.amount - a.amount || a.address.localeCompare(b.address));
+  return rows.slice(0, BOARD_TOP).map((r, i) => ({ ...r, rank: i + 1 }));
+}
+
+async function donationBoard(env: Env, slug: string): Promise<Response> {
+  if (!SLUG_RE.test(slug)) return json({ error: "not_found" }, 404);
+  const prof = await getProfile(env, slug);
+  if (!prof) return json({ error: "not_found" }, 404);
+  const cacheKey = `donateboard:${prof.address}`;
+  const cached = (await env.KV.get(cacheKey, "json")) as { donors: DonorRow[] } | null;
+  if (cached?.donors) return json(cached);
+  const donors = await buildBoard(env, prof.address);
+  await env.KV.put(cacheKey, JSON.stringify({ donors }), { expirationTtl: BOARD_TTL });
+  return json({ donors });
+}
+
+/** Donations are recorded by POST /api/donate when they happen; this stays for clients that report a hash. */
+async function recordDonation(_req: Request, _env: Env): Promise<Response> {
+  return json({ ok: true });
+}
+
+async function api(req: Request, env: Env, url: URL): Promise<Response> {
+  const p = url.pathname, method = req.method;
+  const rm = p.match(/^\/api\/reviews\/([a-z0-9_]{3,24})$/);
+  if (rm) return reviews(req, env, rm[1]);
+  const tm = p.match(/^\/api\/commissions\/(\d+)\/terms$/);
+  if (tm) return commissionTerms(req, env, Number(tm[1]));
+  if (p === "/api/faucet" && method === "POST") return faucet(req, env);
+  if (p === "/api/follows") return follows(req, env);
+  const fm = p.match(/^\/api\/follows\/([a-z0-9_]{3,24})$/);
+  if (fm) return follows(req, env, fm[1]);
+  if (p === "/api/profiles" && method === "GET") return directory(env);
+  const jm = p.match(/^\/api\/journal\/(\d+)$/);
+  if (jm) return journal(req, env, Number(jm[1]));
+  if (p === "/api/config") return json({
+    google: env.GOOGLE_CLIENT_ID || null, embedded: true, email: !!(env.EMAIL && env.EMAIL_FROM), vapid: env.VAPID_PUBLIC || null,
+    escrow: { provider: "hedera", token: CONTRACT_ID },
+  });
+  const hctx = { sessionAddress: async (r: Request) => (await getSession(r, env))?.address ?? null, priceOk: (artist: string, total: bigint, bps: number) => priceMatches(env, artist, total, bps) };
+  if (p.startsWith("/api/escrow/h")) return handleEscrow(req, env, p, hctx);
+  const bm = p.match(/^\/api\/balance\/(0x[0-9a-f]{40})$/);
+  if (bm) { const b = await balanceOf(env, bm[1]); return json({ balance: b === null ? null : Number(b) / 1e7 }); }
+  if (p === "/api/donate" && method === "POST") return donate(req, env, hctx);
+  const cm = p.match(/^\/api\/certificate\/(\d+)\.json$/);
+  if (cm) return certificateJson(env, Number(cm[1]), async (a) => (await env.KV.get(`label:${a}`)) || "");
+  if (p === "/api/notify/commission" && method === "POST") return notifyCommission(req, env);
+  if (p === "/api/notify/event" && method === "POST") return notifyEvent(req, env);
+  if (p === "/api/notify/settings") return notifySettings(req, env);
+  if (p === "/api/notify/push" && method === "POST") return pushSubscribe(req, env);
+  if (p === "/api/notify/latest") return notifyLatest(req, env);
+  if (p === "/api/inbox") return readInbox(req, env);
+
+  // ---- auth ----
+  if (p === "/api/auth/challenge") {
+    const address = url.searchParams.get("address") || "";
+    if (!ADDR_RE.test(address)) return json({ error: "bad_address" }, 400);
+    const nonce = rand();
+    await env.KV.put(`chal:${nonce}`, address, { expirationTtl: 300 });
+    return json({ nonce, message: `Adentu login\n${address}\n${nonce}` });
+  }
+  if (p === "/api/auth/wallet" && method === "POST") {
+    const b = (await req.json().catch(() => null)) as { address?: string; nonce?: string; signature?: string } | null;
+    if (!b?.address || !b.nonce || !b.signature) return json({ error: "bad_request" }, 400);
+    const stored = await env.KV.get(`chal:${b.nonce}`);
+    if (!stored || stored !== b.address) return json({ error: "challenge_expired" }, 400);
+    let ok = false;
+    try { ok = await verifySep53(b.address, `Adentu login\n${b.address}\n${b.nonce}`, b.signature); } catch {}
+    if (!ok) return json({ error: "bad_signature" }, 403);
+    await env.KV.delete(`chal:${b.nonce}`);
+    return json({ ok: true, address: b.address }, 200, { "set-cookie": await newSession(env, { kind: "wallet", address: b.address }) });
+  }
+  if (p === "/api/auth/google" && method === "POST") {
+    if (!env.GOOGLE_CLIENT_ID) return json({ error: "google_off" }, 404);
+    const b = (await req.json().catch(() => null)) as { credential?: string } | null;
+    if (!b?.credential) return json({ error: "bad_request" }, 400);
+    const g = await verifyGoogle(b.credential, env.GOOGLE_CLIENT_ID).catch(() => null);
+    if (!g) return json({ error: "bad_token" }, 403);
+    const email = g.email;
+    const w = await walletFor(env, `g:${email}`);
+    const name = g.name || email.split("@")[0];
+    await rememberLabel(env, w.address, name);
+    return json({ ok: true, email, name, address: w.address }, 200, { "set-cookie": await newSession(env, { kind: "google", email, name, address: w.address }) });
+  }
+  if (p === "/api/auth/password" && method === "POST") return passwordAuth(req, env);
+  if (p === "/api/auth/logout" && method === "POST") return json({ ok: true }, 200, { "set-cookie": `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0` });
+  if (p === "/api/me") {
+    const s = await getSession(req, env);
+    if (!s) return json({ session: null });
+    let slug: string | null = null;
+    if (s.address) slug = await slugByAddress(env, s.address);
+    if (!slug && s.email && s.email === KATHO.googleEmail) slug = KATHO_SLUG;
+    if (!slug && s.email) slug = await env.KV.get(`email:${s.email}`);
+    const prof = slug ? await getProfile(env, slug) : null;
+    return json({ session: s, profile: prof && canEdit(s, prof) ? { slug: prof.slug, name: prof.name, avatar: prof.avatar } : null });
+  }
+
+  // ---- profiles ----
+  let m;
+  if ((m = p.match(/^\/api\/profiles\/check\/([a-z0-9_]+)$/))) {
+    const slug = m[1];
+    const free = SLUG_RE.test(slug) && !RESERVED.has(slug) && !(await getProfile(env, slug));
+    return json({ available: free });
+  }
+  if ((m = p.match(/^\/api\/profiles\/by-address\/(G[A-Z2-7]{55})$/))) {
+    const slug = await slugByAddress(env, m[1]);
+    const prof = slug ? await getProfile(env, slug) : null;
+    if (prof) return json({ slug: prof.slug, name: prof.name });
+    const label = await env.KV.get(`label:${m[1]}`);
+    return json(label ? { name: label } : null);
+  }
+  if ((m = p.match(/^\/api\/donations\/([a-z0-9_]{3,24})$/)) && method === "GET") return donationBoard(env, m[1]);
+  if (p === "/api/donations" && method === "POST") return recordDonation(req, env);
+  if (p === "/api/profiles" && method === "POST") {
+    const s = await getSession(req, env);
+    if (!s?.address) return json({ error: "login_wallet" }, 401);
+    const body = await req.text();
+    let prof: Artist | null = null; try { prof = JSON.parse(body); } catch {}
+    if (!prof) return json({ error: "bad_request" }, 400);
+    const pr = await profileProof(req, env, s, String(prof.slug), body);
+    if (!pr.ok) return json({ error: "bad_signature" }, 403);
+    prof.address = s.address;
+    const bad = rejectProfile(prof);
+    if (bad) return bad;
+    if (RESERVED.has(prof.slug) || (await getProfile(env, prof.slug))) return json({ error: "slug_taken" }, 409);
+    if (await slugByAddress(env, s.address)) return json({ error: "has_profile" }, 409);
+    await env.KV.put(`profile:${prof.slug}`, JSON.stringify(prof));
+    await saveTerms(env, prof.slug, prof.terms);
+    await env.KV.put(`addr:${s.address}`, prof.slug);
+    await rememberLabel(env, s.address, prof.name);
+    await env.KV.put(`proof:${prof.slug}`, JSON.stringify(pr.proof));
+    return json({ ok: true, slug: prof.slug });
+  }
+  if ((m = p.match(/^\/api\/profiles\/([a-z0-9_]+)$/))) {
+    const slug = m[1];
+    const cur = await getProfile(env, slug);
+    if (method === "GET") {
+      if (!cur) return json({ error: "not_found" }, 404);
+      const s = await getSession(req, env);
+      return json({ ...publicProfile(cur), canEdit: canEdit(s, cur), googleEmail: canEdit(s, cur) ? cur.googleEmail || "" : undefined });
+    }
+    if (method === "PUT") {
+      if (!cur) return json({ error: "not_found" }, 404);
+      const s = await getSession(req, env);
+      if (!canEdit(s, cur)) return json({ error: "not_owner" }, 403);
+      const body = await req.text();
+      let next: Artist | null = null; try { next = JSON.parse(body); } catch {}
+      if (!next) { console.warn(`profile rejected slug=${slug} path=body rule=json`); return json({ error: "bad_request" }, 400); }
+      const pr = await profileProof(req, env, s!, slug, body);
+      if (!pr.ok) return json({ error: "bad_signature" }, 403);
+      next.slug = slug;
+      next.address = cur.address; // payout wallet changes are not allowed from the UI
+      const bad = rejectProfile(next, slug);
+      if (bad) return bad;
+      // Move the email index only when the email changed (delete-then-put would leave a gap where that account can't find its profile).
+      const was = (cur.googleEmail || "").toLowerCase(), now = (next.googleEmail || "").toLowerCase();
+      if (was !== now) {
+        if (was) await env.KV.delete(`email:${was}`);
+        if (now) await env.KV.put(`email:${now}`, slug);
+      }
+      await env.KV.put(`profile:${slug}`, JSON.stringify(next));
+      await saveTerms(env, slug, next.terms);
+      await env.KV.put(`proof:${slug}`, JSON.stringify(pr.proof));
+      await rememberLabel(env, cur.address, next.name);
+      if (slug !== KATHO_SLUG) await env.KV.put(`addr:${cur.address}`, slug);
+      return json({ ok: true });
+    }
+  }
+
+  // ---- uploads ----
+  if (p === "/api/upload" && method === "POST") {
+    const s = await getSession(req, env);
+    if (!s) return json({ error: "login" }, 401);
+    const type = req.headers.get("content-type") || "";
+    if (!IMAGE_TYPES.test(type)) { console.warn(`upload rejected type=${type.slice(0, 40)}`); return json({ error: "bad_type" }, 400); }
+    const body = await req.arrayBuffer();
+    if (body.byteLength > LIMITS.imageBytes) { console.warn(`upload rejected size=${body.byteLength}`); return json({ error: "too_big", limit: LIMITS.imageBytes }, 413); }
+    const who = (s.address || s.email || "x").replace(/[^a-zA-Z0-9]/g, "").slice(0, 12).toLowerCase();
+    const key = `u/${who}/${rand().slice(0, 16)}.${type.split("/")[1]}`;
+    await env.MEDIA.put(key, body, { httpMetadata: { contentType: type, cacheControl: "public, max-age=31536000, immutable" } });
+    return json({ url: `/media/${key}` });
+  }
+  return json({ error: "not_found" }, 404);
+}
+
+function mediaKey(pathname: string): string | null {
+  let key = pathname.slice("/media/".length);
+  try { key = decodeURIComponent(key); } catch { return null; }
+  if (!key || key.includes("..") || key.startsWith("/") || key.includes("\\") || key.includes("\0")) return null;
+  return key;
+}
+function parseBytesRange(header: string | null, size: number): { start: number; end: number } | "invalid" | null {
+  if (!header) return null;
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!m) return "invalid";
+  const a = m[1], b = m[2];
+  if (a === "" && b === "") return "invalid";
+  if (a === "") {
+    const suffix = Number(b);
+    if (!Number.isFinite(suffix) || suffix <= 0) return "invalid";
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(a);
+  const end = b === "" ? size - 1 : Number(b);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= size || end < start) return "invalid";
+  return { start, end: Math.min(end, size - 1) };
+}
+async function serveMedia(req: Request, env: Env, pathname: string): Promise<Response> {
+  const key = mediaKey(pathname);
+  if (!key) return new Response("Not found", { status: 404 });
+  const head = await env.MEDIA.head(key);
+  if (!head) return new Response("Not found", { status: 404 });
+  const type = head.httpMetadata?.contentType || "application/octet-stream";
+  const size = head.size;
+  const cache = type.startsWith("video/") ? "public, max-age=86400" : (head.httpMetadata?.cacheControl || "public, max-age=31536000, immutable");
+  const headers = new Headers({
+    "content-type": type,
+    "accept-ranges": "bytes",
+    "cache-control": cache,
+  });
+  if (head.httpEtag) headers.set("etag", head.httpEtag);
+  const ranged = parseBytesRange(req.headers.get("Range"), size);
+  if (ranged === "invalid") {
+    headers.set("content-range", `bytes */${size}`);
+    return new Response(null, { status: 416, headers });
+  }
+  if (req.method === "HEAD" && !ranged) {
+    headers.set("content-length", String(size));
+    return new Response(null, { status: 200, headers });
+  }
+  if (ranged) {
+    const length = ranged.end - ranged.start + 1;
+    const obj = await env.MEDIA.get(key, { range: { offset: ranged.start, length } });
+    if (!obj) return new Response("Not found", { status: 404 });
+    headers.set("content-range", `bytes ${ranged.start}-${ranged.end}/${size}`);
+    headers.set("content-length", String(length));
+    if (req.method === "HEAD") return new Response(null, { status: 206, headers });
+    return new Response(obj.body, { status: 206, headers });
+  }
+  const obj = await env.MEDIA.get(key);
+  if (!obj) return new Response("Not found", { status: 404 });
+  headers.set("content-length", String(size));
+  return new Response(obj.body, { status: 200, headers });
+}
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    const e = env;
+    const url = new URL(req.url);
+    if (url.hostname === "origen.lulox.com.ar") return Response.redirect("https://adentu.lulox.com.ar" + url.pathname + url.search, 301);
+    const old = await legacy(req, env, url);
+    if (old) return old;
+    if (url.pathname.startsWith("/api/")) return api(req, e, url);
+    if (url.pathname.startsWith("/media/")) return serveMedia(req, e, url.pathname);
+    // Profile pages (/@slug) are SPA routes: serve the app shell, with OG tags for link previews.
+    if (url.pathname.startsWith("/@") || url.pathname.startsWith("/%40")) return profileHtml(req, e, url);
+    return e.ASSETS.fetch(req);
+  },
+};

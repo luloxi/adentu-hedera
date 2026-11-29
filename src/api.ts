@@ -1,0 +1,141 @@
+import { IMAGE_TYPES, LIMITS, type Artist, type Problem } from "./artist";
+import type { Signer } from "./hedera";
+import { err } from "./i18n";
+
+export type Me = { session: { address?: string; email?: string; username?: string; name?: string; kind?: "wallet" | "google" | "password" } | null; profile: { slug: string; name: string; avatar: string } | null };
+export type ProfileView = Artist & { canEdit: boolean; hasGoogle: boolean };
+
+/** An API failure: `message` is readable, `code` is the server's key, `problem` names the field when a profile was rejected. */
+export class ApiError extends Error {
+  constructor(message: string, readonly code: string, readonly problem?: Problem) { super(message); }
+}
+async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  let r: Response;
+  try { r = await fetch(path, { credentials: "same-origin", ...init }); } catch { throw new ApiError(err("network"), "network"); }
+  const j: any = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const code = String(j.error || "generic");
+    throw new ApiError(err(code.replace(/^invalid_.*/, "invalid")), code, j.field ? { path: j.field, rule: j.rule, limit: j.limit } : undefined);
+  }
+  return j as T;
+}
+const put = (body: unknown, method = "PUT"): RequestInit => ({ method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+export const me = () => call<Me>("/api/me");
+export const config = () => call<{ google: string | null; embedded: boolean; email: boolean; vapid: string | null }>("/api/config");
+export const logout = () => call("/api/auth/logout", { method: "POST" });
+export async function loginWallet(s: Signer) {
+  const c = await call<{ nonce: string; message: string }>(`/api/auth/challenge?address=${s.address}`);
+  let signature: string;
+  try { signature = await s.signMessage(c.message); } catch { throw new Error(err("login")); }
+  return call("/api/auth/wallet", put({ address: s.address, nonce: c.nonce, signature }, "POST"));
+}
+export const loginGoogle = (credential: string) => call("/api/auth/google", put({ credential }, "POST"));
+export const getProfile = (slug: string) => call<ProfileView>(`/api/profiles/${slug}`);
+export const checkSlug = (slug: string) => call<{ available: boolean }>(`/api/profiles/check/${slug}`);
+/** Profile writes carry a wallet signature over the exact body. Embedded (Google / password) accounts are signed by the Worker. */
+async function signed(p: Artist, signer: Signer | null, method: string): Promise<RequestInit> {
+  const body = JSON.stringify(p);
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (signer && signer.kind !== "embedded") {
+    const d = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body)))].map((x) => x.toString(16).padStart(2, "0")).join("");
+    try { headers["x-adentu-sig"] = await signer.signMessage(`Adentu profile\n${p.slug}\n${d}`); } catch { throw new Error(err("login")); }
+  }
+  return { method, headers, body };
+}
+export const createProfile = async (p: Artist, s: Signer | null) => call<{ slug: string }>("/api/profiles", await signed(p, s, "POST"));
+export const saveProfile = async (p: Artist, s: Signer | null) => call(`/api/profiles/${p.slug}`, await signed(p, s, "PUT"));
+export const loginPassword = (username: string, password: string, mode: "signin" | "signup") => call<{ address: string }>("/api/auth/password", put({ username, password, mode }, "POST"));
+/** The embedded wallet: transactions are signed by the Worker for the signed-in Google / password account (testnet only). */
+export function embeddedSigner(address: string): Signer {
+  return {
+    address, kind: "embedded",
+    sign: async (xdr) => (await call<{ xdr: string }>("/api/wallet/sign", put({ xdr }, "POST"))).xdr,
+    signMessage: async () => { throw new Error(err("login")); },
+  };
+}
+export type Notif = { email: string; emailOn: boolean; push: number };
+export const getNotif = () => call<Notif>("/api/notify/settings");
+export const setNotif = (n: { email: string; emailOn: boolean }) => call<Notif>("/api/notify/settings", put(n));
+export const pushSubscribe = (sub: PushSubscriptionJSON) => call("/api/notify/push", put(sub, "POST"));
+export const notifyCommission = (id: number) => call("/api/notify/commission", put({ id }, "POST")).catch(() => null);
+export type InboxKind = "commissioned" | "accepted" | "sketches" | "sketches_ok" | "jpg" | "finals" | "cert" | "review" | "extension" | "extension_ok" | "extension_no";
+export type InboxItem = { id: string; at: number; kind: InboxKind; title: string; href: string; read: boolean; commissionId: number };
+export type Inbox = { items: InboxItem[]; unread: number; push: number };
+export const getInbox = () => call<Inbox>("/api/inbox");
+export const readInbox = (body: { id?: string; all?: boolean }) => call<Inbox>("/api/inbox", put(body, "POST"));
+export const notifyEvent = (id: number, kind: InboxKind) => call("/api/notify/event", put({ id, kind }, "POST")).catch(() => null);
+const nameCache = new Map<string, Promise<{ slug: string; name: string } | null>>();
+export const byAddress = (a: string) => {
+  if (!nameCache.has(a)) nameCache.set(a, call<{ slug: string; name: string } | null>(`/api/profiles/by-address/${a}`).catch(() => null));
+  return nameCache.get(a)!;
+};
+
+/** Resize in the browser (max 1400px, webp) and upload to R2. `onProgress` gets 0..1 while the bytes go up. */
+export async function upload(file: File, onProgress?: (done: number) => void): Promise<string> {
+  const bmp = await createImageBitmap(file).catch(() => null);
+  let blob: Blob = file;
+  if (bmp) {
+    const k = Math.min(1, 1400 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement("canvas");
+    c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+    c.getContext("2d")!.drawImage(bmp, 0, 0, c.width, c.height);
+    blob = await new Promise<Blob>((res) => c.toBlob((b) => res(b || file), "image/webp", 0.85));
+  }
+  const type = blob.type || "image/webp";
+  if (!IMAGE_TYPES.test(type)) throw new ApiError(err("bad_type"), "bad_type");
+  if (blob.size > LIMITS.imageBytes) throw new ApiError(err("too_big"), "too_big");
+  return new Promise<string>((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", "/api/upload");
+    x.setRequestHeader("content-type", type);
+    x.upload.onprogress = (e) => { if (e.lengthComputable) onProgress?.(e.loaded / e.total); };
+    x.onerror = x.ontimeout = () => reject(new ApiError(err("network"), "network"));
+    x.onload = () => {
+      let j: any = {}; try { j = JSON.parse(x.responseText); } catch {}
+      if (x.status >= 200 && x.status < 300 && j.url) return resolve(j.url);
+      const code = String(j.error || "upload");
+      reject(new ApiError(err(["bad_type", "too_big", "login"].includes(code) ? code : "upload"), code));
+    };
+    x.send(blob);
+  });
+}
+
+export type JournalEntry = { at: number; kind: "note" | "sketch" | "progress" | "registry"; text: string; img?: string; hash?: string };
+export const getJournal = (id: number) => call<{ entries: JournalEntry[] }>(`/api/journal/${id}`).then((r) => r.entries);
+export const postJournal = (id: number, e: Omit<JournalEntry, "at">) => call<{ entries: JournalEntry[] }>(`/api/journal/${id}`, put(e, "POST")).then((r) => r.entries);
+
+export type Card = { slug: string; name: string; avatar: string; tagline: string; place: string; works: { src: string; title: string }[]; types: { id: string; name: string; priceUsdc: number; color: string }[] };
+export type Follows = { slugs: string[]; session: boolean; profiles?: Card[] };
+export const getFollows = () => call<Follows>("/api/follows");
+export const follow = (slug: string) => call<Follows>(`/api/follows/${slug}`, { method: "POST" });
+export const unfollow = (slug: string) => call<Follows>(`/api/follows/${slug}`, { method: "DELETE" });
+export const directory = () => call<{ profiles: Card[] }>("/api/profiles").then((r) => r.profiles);
+
+export type ReviewItem = { id: string; sample?: boolean; name: string; type: string; typeEn?: string; img: string; date: string; stars: number; text: string; textEn?: string; commissionId?: number };
+export const getReviews = (slug: string) => call<{ items: ReviewItem[] }>(`/api/reviews/${slug}`);
+export async function putReview(slug: string, body: { commissionId: number; stars: number; text: string }, signer?: Signer | null) {
+  const payload: any = { ...body };
+  if (signer && signer.kind !== "embedded") {
+    const d = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body.text)))].map((x) => x.toString(16).padStart(2, "0")).join("");
+    payload.address = signer.address;
+    try { payload.signature = await signer.signMessage(`Adentu review\n${slug}\n${body.commissionId}\n${body.stars}\n${d}`); } catch { /* session may still be enough */ }
+  }
+  return call(`/api/reviews/${slug}`, put(payload));
+}
+export type Shipping = "none" | "coordinate";
+export type TermsSnap = { slug?: string; hash: string; text?: string; at?: number; shipping?: Shipping };
+export const getCommissionTerms = (id: number) => call<TermsSnap | null>(`/api/commissions/${id}/terms`);
+export async function saveCommissionTerms(id: number, body: { hash: string; text: string; slug: string; shipping?: Shipping }, signer?: Signer | null) {
+  const payload: any = { ...body };
+  if (signer && signer.kind !== "embedded") {
+    payload.address = signer.address;
+    try { payload.signature = await signer.signMessage(`Adentu terms\n${id}\n${body.hash}`); } catch {}
+  }
+  return call(`/api/commissions/${id}/terms`, put(payload, "POST")).catch(() => null);
+}
+
+export type Donor = { rank: number; amount: number; name?: string; slug?: string; address: string; hash: string };
+export const donations = (slug: string) => call<{ donors: Donor[] }>(`/api/donations/${slug}`);
+export const recordDonation = (hash: string) => call<{ ok: boolean }>("/api/donations", put({ hash }, "POST")).catch(() => null);
+
