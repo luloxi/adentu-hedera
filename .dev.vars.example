@@ -1,0 +1,4 @@
+# Copy to .dev.vars (gitignored). Testnet only.
+HEDERA_ACCOUNT_ID=0.0.xxxxxxx
+HEDERA_PRIVATE_KEY=<ECDSA private key hex>
+ADMIN_TOKEN=<random string, optional: enables pause/unpause>
