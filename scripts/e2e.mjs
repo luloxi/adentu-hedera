@@ -1,5 +1,5 @@
 // End-to-end test against a running deployment (local `wrangler dev` or prod).
-// Usage: BASE_URL=https://origen.lulox.com.ar node scripts/e2e.mjs
+// Usage: BASE_URL=https://adentu.lulox.com.ar node scripts/e2e.mjs
 const BASE = process.env.BASE_URL || "http://localhost:8787";
 const MIRROR = "https://testnet.mirrornode.hedera.com/api/v1";
 const post = async (p, b) => { const r = await fetch(BASE + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b || {}) }); const d = await r.json(); if (!r.ok) throw new Error(p + ": " + d.error); return d; };

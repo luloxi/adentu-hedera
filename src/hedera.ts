@@ -31,7 +31,7 @@ async function run<T extends Transaction>(tx: T, c: Client) {
 
 export async function createTopic(env: HEnv) {
   const { c, key } = client(env);
-  const { txId, receipt } = await run(new TopicCreateTransaction().setTopicMemo("Origen · bitácora de hitos").setAdminKey(key.publicKey).setSubmitKey(key.publicKey), c);
+  const { txId, receipt } = await run(new TopicCreateTransaction().setTopicMemo("Adentu · bitácora de hitos").setAdminKey(key.publicKey).setSubmitKey(key.publicKey), c);
   return { topicId: receipt.topicId!.toString(), txId };
 }
 
@@ -47,7 +47,7 @@ export const COLLECTION_ROYALTY_PCT = 10;
 export async function createCollection(env: HEnv) {
   const { c, key, operator } = client(env);
   const tx = new TokenCreateTransaction()
-    .setTokenName("Origen · Certificados de obra")
+    .setTokenName("Adentu · Certificados de obra")
     .setTokenSymbol("ORIGEN")
     .setTokenType(TokenType.NonFungibleUnique)
     .setSupplyType(TokenSupplyType.Infinite)
@@ -60,7 +60,7 @@ export async function createCollection(env: HEnv) {
     .setMetadataKey(key.publicKey)
     .setFeeScheduleKey(key.publicKey)
     // protobufjs + nodejs_compat Buffer.utf8Write breaks on strings >= 40 chars inside workerd: keep strings short.
-    .setTokenMemo("Origen: certificados de obra")
+    .setTokenMemo("Adentu: certificados de obra")
     .setCustomFees([new CustomRoyaltyFee().setNumerator(COLLECTION_ROYALTY_PCT).setDenominator(100).setFeeCollectorAccountId(operator)]);
   const { txId, receipt } = await run(tx, c);
   return { tokenId: receipt.tokenId!.toString(), txId };

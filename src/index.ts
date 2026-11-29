@@ -36,7 +36,7 @@ async function collection(env: Env) {
 
 async function log(env: Env, msg: Record<string, unknown>) {
   if (!configured(env)) return { error: "sin cuenta operadora" };
-  try { return await submitMessage(env, await topicId(env), { app: "origen", ...msg, ts: new Date().toISOString() }); }
+  try { return await submitMessage(env, await topicId(env), { app: "adentu", ...msg, ts: new Date().toISOString() }); }
   catch (e: any) { return { error: String(e?.message || e).slice(0, 200) }; }
 }
 
@@ -55,6 +55,9 @@ async function mint(env: Env, c: Commission) {
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url); const p = url.pathname; const M = req.method;
+    if (url.hostname === "origen.lulox.com.ar") {
+      return Response.redirect("https://adentu.lulox.com.ar" + url.pathname + url.search, 301);
+    }
     if (p === "/" || p.startsWith("/c/")) return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8" } });
     if (p === "/favicon.svg") return new Response(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#111"/><circle cx="32" cy="32" r="16" fill="none" stroke="#F5F5F3" stroke-width="6"/></svg>`, { headers: { "content-type": "image/svg+xml" } });
 
